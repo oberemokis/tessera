@@ -11697,9 +11697,9 @@
     {
       "id": "E-15",
       "title": "Correct the small findings that the last reviews left open",
-      "depends_on": ["E-13", "G-25", "G-03"],
+      "depends_on": ["E-13", "G-25", "G-03", "G-26"],
       "role": "implementer",
-      "problem": "The last reviews of E-13 and G-25 found every criterion met and left small findings open. Restricted stages: the checkout of a plan is resolved a second time after the start, so a link that changes meanwhile can record another directory than the one that was judged. The expiry of an approval is not compared again after its consumption, which can wait for a lock. A check with a route still accepts the open gate, so a forgotten argument would not fail closed. An existing data/tmp keeps a wider mode than a new one. A checkout inside the data directory passes the plan. A Windows path without a drive counts as absolute. A safe PATH directory can hold a link to a program in the checkout. Links at data/cache and data/state are not judged, and a start without PATH lets a shell search the working directory. A foreign prompt between two answers does not stop the next answer. Host writes: two receipts are built inside their selector, some names and comments say something else than the code, and the conditions for enabling a route stand below an unrelated heading. The texts about readers promise one exact group, but a write compares only the visibility of the target, so a new member of a private repository is never noticed. The entry that the tests use for a push without its host operation is a production export that no rule protects. Tests: opencode-restricted.test.ts holds about 3,500 lines of restricted cases in one suite with repeated steps, and several checks have no sensitive case. GitLab pipeline evidence (G-03): several rules have no case that would notice their loss, among them the project of a started pipeline and the complete coverage beside a skipped pipeline. Pipelines and failed jobs of the source project can use up the limits that they share with the target. The password of a .netrc line stays in a log excerpt. Some comments, names and pages say less than the code does.",
+      "problem": "The last reviews of E-13 and G-25 found every criterion met and left small findings open. Restricted stages: the checkout of a plan is resolved a second time after the start, so a link that changes meanwhile can record another directory than the one that was judged. The expiry of an approval is not compared again after its consumption, which can wait for a lock. A check with a route still accepts the open gate, so a forgotten argument would not fail closed. An existing data/tmp keeps a wider mode than a new one. A checkout inside the data directory passes the plan. A Windows path without a drive counts as absolute. A safe PATH directory can hold a link to a program in the checkout. Links at data/cache and data/state are not judged, and a start without PATH lets a shell search the working directory. A foreign prompt between two answers does not stop the next answer. Host writes: two receipts are built inside their selector, some names and comments say something else than the code, and the conditions for enabling a route stand below an unrelated heading. The texts about readers promise one exact group, but a write compares only the visibility of the target, so a new member of a private repository is never noticed. The entry that the tests use for a push without its host operation is a production export that no rule protects. Tests: opencode-restricted.test.ts holds about 3,500 lines of restricted cases in one suite with repeated steps, and several checks have no sensitive case. GitLab pipeline evidence (G-03): several rules have no case that would notice their loss, among them the project of a started pipeline and the complete coverage beside a skipped pipeline. Pipelines and failed jobs of the source project can use up the limits that they share with the target. The password of a .netrc line stays in a log excerpt. Some comments, names and pages say less than the code does. Runs from issues (G-26): the page counts three cases in which a step saves no withdrawal, leaves out an interruption before the step begins to check the issue, and calls a refusal and a failure of the policy check by one name. It does not say that the digest of a source covers neither the brief nor the start. After the loss of a record and its start its advice leads to an approval without a digest. It promises a removed text after a lost commit answer, although a refused removal commits only its audit entry. A condition of the query for a removed text has no reason beside it, one function is named like the state of a cancelled run, and two field contracts are incomplete. No case lets the policy check end with a defect after an interrupted step. One helper of the tests deletes more than its name says, and several blocks and assertions are repeated.",
       "goal": "Make each named check fail closed, give every untested check a case that notices its loss, and split the suite of the restricted stages so that a reader finds one rule in one place.",
       "rationale": "None of these findings shows wrong behavior on a route that exists today. They would cost more once a production route uses the code.",
       "outputs": [
@@ -11745,6 +11745,12 @@
         "evaluation/pipeline-gate.ts",
         "evaluation/pipeline-gate.test.ts",
         "evaluation/README.md",
+        "api/README.md",
+        "api/operations.ts",
+        "guided.ts",
+        "state/postgres-source-removal.ts",
+        "local-issues.test.ts",
+        "state/postgres-issues.test.ts",
         "docs/reports.json#/E-15"
       ],
       "acceptance": [
@@ -11755,7 +11761,9 @@
         "Build the withheld receipts of a workflow start and a merge in one named function each. Give the conditions for enabling a route a heading of their own and correct the links to them. Correct the names, comments and statements that the last reviews of E-13 and G-25 listed, among them the comments of cancel, otherProcess and the platform of a dedicated environment, the advice for required root instructions, the sentence that a named variable was never observed in an MCP server, the meaning of a refused route in the audit and in the stored fact, and the time in which another repository can take the path of a review request. Let the comments on a missing decision say that the decision must name the same server too, also beside the function that requires a route for a comment. Give the default variant one definition. Say in the comment of the readers, in both notices and in the conditions that an approval names the visibility of the target and that a change of its members is not noticed. Refuse an import of the push entry for tests from a production module in bun run check. Change no answer.",
         "Break each of these rules once and find a failing case: the answer of the losing dispatch of a comment or a review request, a last check of a merge that fails or takes too long, one kept answer after two pushes, the refused answer of a second push while the first one still inspects the branches, the claim of a comment or a review request that waits for its access facts while a second dispatch starts, the call that a failed confirmation uses, access facts that a push reads after its last check, an answer to a review request that names another repository, and the actor, action and target of an audited push compared with values that do not come from the plan. Give each repeated flow of the changed host tests one helper, keep the assertions out of the actions, and keep every case and its expectation.",
         "Break each of these rules of the GitLab pipeline evidence once and find a failing case: the project in the answer about a started pipeline, complete pipelines beside a skipped pipeline of a project without permission both for a listed and for a started one, a newer pipeline of another commit in the order of the logs, the jobs and the trigger jobs of a pipeline after a failed second look at one of the two lists, complete files after a failed list of pipelines, the excerpt of a log that would start too late, and a setting whose name only ends in _auth. Let the gate refuse an incomplete list that lacks the required job in a case of its own file, and measure the redaction of lines with the prefix of GitLab.",
-        "Keep the pipelines and failed jobs of the source project from using up the limits that they share with the target, or name this limit in the conditions for enabling a route with GitLab. Replace the password of a .netrc line in an excerpt. Return the wait of a rate limit from the collection of pipelines as the collection of changes does, or describe why it is absent. Correct the comments, names and pages that the last review of G-03 listed, among them the contract of the job lists of a reader, the reasons of an incomplete part, the third cause of a truncated log and the findings of a wrong trigger job. Let the helper that is named after the order of the logs check that order in every call. Give each repeated flow of the changed tests one helper, and keep every case and its expectation."
+        "Keep the pipelines and failed jobs of the source project from using up the limits that they share with the target, or name this limit in the conditions for enabling a route with GitLab. Replace the password of a .netrc line in an excerpt. Return the wait of a rate limit from the collection of pipelines as the collection of changes does, or describe why it is absent. Correct the comments, names and pages that the last review of G-03 listed, among them the contract of the job lists of a reader, the reasons of an incomplete part, the third cause of a truncated log and the findings of a wrong trigger job. Let the helper that is named after the order of the logs check that order in every call. Give each repeated flow of the changed tests one helper, and keep every case and its expectation.",
+        "Correct the page on runs from issues. Name an interruption before the step begins to check the issue among the cases without a saved withdrawal, and separate a policy check that cannot complete from one that refuses. Say there and in the contract of the field that the digest of a source leaves out the brief and the fields of the start, and advise to read the source again after a review. Advise to reject a run whose source was shown before and whose record and start are lost. Describe what a removal has committed when only the answer to its commit is lost, also for a refused removal. Give the reason for the condition on removed texts beside the query, complete the contracts of the two digest fields, and rename the end of an interrupted or broken step so that it does not read like a cancelled run.",
+        "Let the policy check end with a defect after an interrupted step, and require the interruption as the outcome. Give the helper of the tests that deletes every command of an execution, and those that change a session in place, names that say so. Reuse the existing helpers for a start and a removal, give each repeated block one helper and each group of generic assertions a named function. Keep every case and its expectation."
       ],
       "acceptance_ids": [
         "E-15:AC-01",
@@ -11765,7 +11773,9 @@
         "E-15:AC-05",
         "E-15:AC-06",
         "E-15:AC-07",
-        "E-15:AC-08"
+        "E-15:AC-08",
+        "E-15:AC-09",
+        "E-15:AC-10"
       ],
       "external_inputs": [
         "Disposable PostgreSQL containers, the pinned OpenCode release with synthetic models, and the controlled GitHub and GitLab servers of G-25 on loopback addresses.",
@@ -11786,6 +11796,11 @@
           "kind": "observation",
           "statement": "The read of a started pipeline compares its project, ID and commit, and no case answers with another project.",
           "source_ref": "runtime/gitlab-pipelines.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The helper loseFirstRecordAndStart deletes every command of the execution, and loseFirstRecordAndStartOnly deletes the start alone.",
+          "source_ref": "local-issues.test.ts"
         }
       ],
       "assumptions": [
@@ -11795,7 +11810,8 @@
       "constraints": [
         "Keep every answer, receipt and audit entry of E-13 and G-25 except where a criterion names a change.",
         "Run bun run check with PostgreSQL and publish observations by criterion.",
-        "Keep every answer of G-03 except where a criterion names a change."
+        "Keep every answer of G-03 except where a criterion names a change.",
+        "Keep every answer of G-26 except where a criterion names a change."
       ],
       "non_goals": [
         "A production route for a restricted stage or a host write.",
@@ -11807,7 +11823,9 @@
         "orchestration/README.md",
         "orchestration/change-merge.ts",
         "runtime/gitlab-pipelines.ts",
-        "evaluation/README.md"
+        "evaluation/README.md",
+        "api/README.md",
+        "local-issues.test.ts"
       ],
       "review_focus": "Try to start a service or submit a prompt under values that differ from the judged ones, and look for a case that was lost in the split.",
       "verification_refs": [
