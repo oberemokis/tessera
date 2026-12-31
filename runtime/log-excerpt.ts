@@ -1,10 +1,17 @@
 import type { ReadableStream } from "node:stream/web";
 import type { Excerpt } from "./change-inspection.ts";
+import { limited, whole, type Extent } from "./coverage.ts";
 
 /** Limit what is read from a log and what is kept of it. */
 export type ExcerptLimits = {
   /** Supply the text that marks a line with an error in the logs of this provider. */
   readonly marker: string;
+
+  /**
+   * Optionally state that every whole log of this provider ends with a line that holds the marker.
+   * A log without this end is then known to lack something. Without it the end proves nothing.
+   */
+  readonly endsWithMarker?: boolean;
 
   /** Limit the bytes that are used. The stream is canceled once more than these arrive. */
   readonly scanBytes: number;
@@ -200,6 +207,11 @@ const gitlabTokenNames = [
   "glsoat",
   "glffct",
   "glhcat",
+  "glrct",
+  "glsat",
+  "gliamat",
+  "gliamrt",
+  "gliamac",
 ];
 
 /**
@@ -215,6 +227,9 @@ const gitlabToken = new RegExp(String.raw`(?:${gitlabTokenNames.join("|")})-[\w.
 const knownTokens: readonly RegExp[] = [
   /(?:gh[pousr]|github_pat)_\w{16,}/gu,
   gitlabToken,
+
+  // The registration token of a runner has a fixed beginning without a hyphen behind it.
+  /GR1348941[\w-]{16,}/gu,
   /(?:xox[a-z]|xapp)-[\w-]{10,}/gu,
   /npm_[A-Za-z0-9]{30,}/gu,
   /(?:AKIA|ASIA)[A-Z0-9]{16,}/gu,
@@ -382,6 +397,10 @@ function addLine({ lines, lastOfStream }: OpenLines, line: string) {
  * Remove the prefix of every GitLab line and join a continuation with the last line of its stream,
  * also across lines of another stream. The runner can split a line at any character, so a credential
  * can be split there too. Every other line stays as it is.
+ *
+ * This comes before the cleaning rules, because the runner writes a prefix only behind a line feed.
+ * Those rules turn a carriage return into a line feed, and the text of a job behind it could imitate
+ * a prefix.
  */
 function joinStreams(text: string) {
   const open: OpenLines = {
@@ -412,8 +431,6 @@ function redactLines(lines: readonly string[]) {
  * @returns The cleaned text with every recognized credential replaced.
  */
 export function redactLog(text: string): string {
-  // The prefixes go first, because the runner writes them only behind a line feed. A carriage return
-  // becomes a line feed in the next step, and the text of a job behind it could imitate a prefix.
   return redactLines(joinStreams(text).lines);
 }
 
@@ -472,8 +489,23 @@ type LogText = {
   /** Hold the text without the notice of the runner. */
   readonly text: string;
 
-  /** State whether nothing is missing. Either this read or the runner can cut a log. */
-  readonly isWhole: boolean;
+  /** Name what is missing behind the text. */
+  readonly missing:
+    /** The log is whole. */
+    | "nothing"
+    /** This read or the runner reached its limit and left out the rest. */
+    | "limit"
+    /** The log lacks the line that ends every whole log of its provider, and nothing says why. */
+    | "end";
+};
+
+/** Translate what is missing behind a log into its coverage. */
+const logExtents: Readonly<Record<LogText["missing"], Extent>> = {
+  nothing: whole,
+  limit: limited,
+  end: {
+    coverage: "truncated",
+  },
 };
 
 /** Drop a cut last line without a GitLab prefix. One with a prefix goes with its stream later. */
@@ -483,37 +515,61 @@ function dropCutLine(text: string) {
   return readStreamLine(text.slice(start)) ? text : text.slice(0, start);
 }
 
-/** Look for a cut of the runner in a log that was received completely. */
-function inspectWhole(text: string): LogText {
+/** Detect a last line that holds the marker. Without its line feed the line can be cut itself. */
+function endsWithMarkedLine(text: string, marker: string) {
+  const closedText = text.slice(0, -1);
+
+  const lastLine = closedText.slice(closedText.lastIndexOf("\n") + 1);
+
+  return text.endsWith("\n") && lastLine.includes(marker);
+}
+
+/** Detect a log without the end that every whole log of its provider has. */
+function lacksEnd(text: string, { marker, endsWithMarker = false }: ExcerptLimits) {
+  // An empty log has no line that could be cut or continued, so it stays complete.
+  const mustEndWithMarker = endsWithMarker && text !== "";
+
+  return mustEndWithMarker && !endsWithMarkedLine(text, marker);
+}
+
+/** Look for a cut in a log that was received completely. */
+function inspectWhole(text: string, limits: ExcerptLimits): LogText {
   // A job can print the same words, so the notice counts only at the very end. A job that ends with
   // them merely loses its last lines, which is safe.
   const output = text.replace(runnerNotice, "");
 
-  if (output === text) {
+  if (output !== text) {
     return {
-      text,
-      isWhole: true,
+      text: dropCutLine(output),
+      missing: "limit",
+    };
+  }
+
+  if (lacksEnd(text, limits)) {
+    return {
+      text: dropCutLine(text),
+      missing: "end",
     };
   }
 
   return {
-    text: dropCutLine(output),
-    isWhole: false,
+    text,
+    missing: "nothing",
   };
 }
 
 /** Decode the received bytes and find out whether anything is missing behind them. */
-function decodeStart({ bytes, isWhole }: LogStart): LogText {
+function decodeStart({ bytes, isWhole }: LogStart, limits: ExcerptLimits): LogText {
   const text = new TextDecoder().decode(bytes);
 
   if (isWhole) {
-    return inspectWhole(text);
+    return inspectWhole(text, limits);
   }
 
   return {
     // The dropped line can contain the beginning of a credential that no rule recognizes.
     text: text.slice(0, findLastEnd(text)),
-    isWhole: false,
+    missing: "limit",
   };
 }
 
@@ -533,10 +589,10 @@ function dropLastOfStreams({ lines, lastOfStream }: OpenLines): readonly string[
  * Redact the decoded text of a log. A cut log also loses the last line of every GitLab stream,
  * because a line that is missing can continue it and hold the rest of a credential.
  */
-function redactText({ text, isWhole }: LogText) {
+function redactText({ text, missing }: LogText) {
   const open = joinStreams(text);
 
-  return redactLines(isWhole ? open.lines : dropLastOfStreams(open));
+  return redactLines(missing === "nothing" ? open.lines : dropLastOfStreams(open));
 }
 
 /** Limit the UTF-16 units of one line. */
@@ -769,9 +825,12 @@ function writeLines(lines: readonly string[], chosen: ReadonlySet<number>) {
  * Keep the lines around the marked errors of a log, or its end when no line is marked. It reads the
  * stream up to the limit and redacts the text before it is cut, so that no cut can split a secret.
  * A longer log is `truncated` with the reason `limit`, and so is one that GitLab Runner cut at its
- * own limit. The notice of the runner is left out. Both also lose the last line of each GitLab
- * stream, because its rest may be missing. A stream that fails rejects the promise with the error
- * of the stream alone. It sends no request, and the caller supplies the open stream.
+ * own limit. The notice of the runner is left out. With `endsWithMarker` a log whose last line lacks
+ * the marker or its line feed is `truncated` without a reason, because nothing says why its end is
+ * missing. An empty log stays `complete`. Each of the three cut logs also loses its unfinished line
+ * and the last line of each GitLab stream, because the rest may be missing. A stream that fails
+ * rejects the promise with the error of the stream alone. It sends no request, and the caller
+ * supplies the open stream.
  * @param stream Unread bytes of one log.
  * @param limits Marker and limits of the excerpt.
  * @returns The redacted lines with the coverage of the log.
@@ -780,22 +839,12 @@ export async function excerptOf(
   stream: ReadableStream<Uint8Array>,
   limits: ExcerptLimits,
 ): Promise<Excerpt> {
-  const log = decodeStart(await readStart(stream, limits.scanBytes));
+  const log = decodeStart(await readStart(stream, limits.scanBytes), limits);
 
   const lines = splitLines(redactText(log));
 
-  const text = writeLines(lines, chooseLines(lines, limits));
-
-  if (log.isWhole) {
-    return {
-      coverage: "complete",
-      text,
-    };
-  }
-
   return {
-    coverage: "truncated",
-    reason: "limit",
-    text,
+    ...logExtents[log.missing],
+    text: writeLines(lines, chooseLines(lines, limits)),
   };
 }

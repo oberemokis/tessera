@@ -8,8 +8,9 @@ import type {
   Job,
   Run,
 } from "../runtime/change-inspection.ts";
+import { isComplete } from "../runtime/coverage.ts";
 import type { CheckStatus } from "./evidence.ts";
-import { filesAt, isComplete, text, workProblem, type Cited } from "./inspection-parts.ts";
+import { filesAt, text, workProblem, type Cited } from "./inspection-parts.ts";
 import { judgeJob, RequiredJob, type JobFinding } from "./pipeline-gate.ts";
 import { judgeRunOrigin, type OriginProblem } from "./run-origin.ts";
 import { compareWorkflowFile } from "./workflow-identity.ts";
@@ -152,7 +153,8 @@ export type GateReason = {
     | "wrongWorkflow"
     /**
      * The change edits, adds, renames or deletes the required workflow file or the file that defines
-     * the pipeline of a required job.
+     * the first pipeline of a required job. The first pipeline is the one that `source` and
+     * `projectId` select. The file that defines a started pipeline is not watched.
      */
     | "workflowChanged"
     /**
@@ -1245,12 +1247,13 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
  * earlier target is ignored with its checks if a run without such a finding supplies the check. A
  * run of unknown origin is never ignored. Such a check always carries `testedCommitUnknown`.
  *
- * A required job needs complete pipelines and, unless the inspection has none, complete files. Only
- * the newest pipeline of the judged commit, the declared project and source counts, and in it only
- * the newest attempt of the job. The requirement can lead through trigger jobs to a started
- * pipeline, which then must contain the job. A change of the file that defines the pipeline is a
- * finding. A counted job always carries `workflowUnverified`, and also `testedCommitUnknown` once a
- * trigger job led to another project.
+ * A required job needs complete pipelines and, unless the inspection has none, complete files. Its
+ * first pipeline is the newest one of the judged commit, the declared project and source. Only this
+ * one counts, and in it only the newest attempt of the job. The requirement can lead through trigger
+ * jobs to a started pipeline, which then must contain the job. A change of the file that defines the
+ * first pipeline is a finding, but the file of a started pipeline is not watched. A counted job
+ * always carries `workflowUnverified`, and also `testedCommitUnknown` once a trigger job led to
+ * another project.
  *
  * A counted status carries `producerUnproven` unless the policy promises an exclusive account and
  * the host does not show that producers share it. No caveat changes the status.

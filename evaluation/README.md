@@ -71,22 +71,33 @@ This requirement accepts the job `test` in the pipeline that the trigger job
   pipeline, it must also run for the same commit as there. Without `through`
   the first pipeline must contain the job itself.
 - Every `projectId` must be the target, the source of the merge request or one
-  of the `projects` of the collection. No job of another project was read. The
-  result is `incompleteCoverage` if a trigger job leads to the named project,
-  or if the merge request lists a first pipeline of it that fits. Without such
-  a first pipeline the reasons for a miss below apply.
-- `configPath` names the file that defines the pipeline, `.gitlab-ci.yml` by
-  default. A change that touches this file is reported even beside a green
-  job, because the job then judges its own definition.
+  of the `projects` of the collection. No job of a project outside this set was
+  read. If a requirement names such a project, the result is
+  `incompleteCoverage` when a trigger job leads there, or when the merge
+  request lists a first pipeline of it that fits. Without such a first pipeline
+  the reasons for a miss below apply.
+- `configPath` names the file that defines the first pipeline, `.gitlab-ci.yml`
+  by default. A change that touches this file is reported even beside a green
+  job, because the job then judges its own definition. A change of the file
+  that defines a started pipeline is not reported.
 
 Only the newest pipeline of the judged commit, the project and the source
 counts, and in it only the newest attempt of the job. A green pipeline does
 not replace a missing job, and an older success does not hide a later
 failure. A required job must succeed even if it sets `allow_failure`.
 
+A pipeline for a merged result or a merge train runs for another commit than
+the newest one of the merge request. It neither satisfies nor blocks a
+requirement for that commit, even if it is newer and failed. If no first
+pipeline fits, it can only explain the miss as `wrongRevision`.
+
 A job that does not exist is reported as `missing`, or as `pending` while its
 pipeline still runs. Evidence that was not read completely, or whose newest
 item is unclear, is reported as `incompleteCoverage`.
+
+The state of a trigger job counts only if it started no pipeline. It is then
+reported as `failed`, `pending` or `notSucceeded`, and as `missing` if it
+succeeded. Once a pipeline was started, the required job alone is judged.
 
 If no first pipeline fits, the first of these reasons that applies is reported:
 

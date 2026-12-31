@@ -213,9 +213,13 @@ The adapter is `controlled`, so no route with GitLab is enabled. All requests ar
   with one path: `removed` and `added`.
 - The pipelines of the merge request. For those of the newest commit it also reads the
   jobs and the trigger jobs, each with every attempt.
-- The pipelines that these trigger jobs started, up to two levels deep. It asks only the
-  target project, the source project and the projects that you list in `projects`.
+- The pipelines that these trigger jobs started, up to two levels deep, with their jobs
+  and trigger jobs.
 - The logs of failed jobs, each as a redacted excerpt.
+
+It reads jobs and logs only for pipelines of permitted projects. These are the target
+project, the source project and the projects that you list in `projects`. The rule is the
+same for a pipeline that the merge request lists and for one that a trigger job started.
 
 Before it reads the logs, it looks at everything except the files again, also at each
 started pipeline. If something moved, it discards the whole attempt and collects once
@@ -230,9 +234,9 @@ is the latest attempt, whatever the order of the list. If the list is incomplete
 
 - `checks`, `statuses`, `runs` and the top-level `jobs` are `unavailable`. The jobs of
   GitLab stand below their pipeline. Reviews, threads and comments are absent.
-- If the list of the merge request names a pipeline of another commit, its `jobs` and
-  `triggers` are `unavailable`. A started pipeline is read whatever its commit is, and
-  `sha` names that commit.
+- If the list of the merge request names a pipeline of another commit or of a project that
+  you did not permit, its `jobs` and `triggers` are `unavailable`. A started pipeline is
+  read whatever its commit is, and `sha` names that commit.
 - A started pipeline in a project that you did not permit is not asked for. It stays
   visible in `downstream` of its trigger job.
 - GitLab may leave out pipelines that the account cannot see, without a refusal. The
@@ -249,11 +253,24 @@ is the latest attempt, whatever the order of the list. If the list is incomplete
 | All pipelines whose jobs are read | 20 |
 | Jobs of one pipeline | 5 pages, 100 requested on each |
 | Trigger jobs of one pipeline | 2 pages, 100 requested on each |
-| Logs | 5 jobs, those that count before superseded ones. No log is started later than 50 seconds after the start. |
+| Logs | 5 failed jobs in the order below. No log is started later than 50 seconds after the start. |
 | One log | The first 10 MiB are searched. The excerpt holds at most 200 lines and 16 KiB. |
 
+The logs are read in this order:
+
+1. Jobs of a current pipeline that no later attempt replaced.
+2. Jobs of an older pipeline that no later attempt replaced.
+3. Attempts that a later one replaced.
+
+A pipeline is current if it is the newest one of the newest commit for its project and
+source. A started pipeline is current if a trigger job of a current pipeline started it
+and no later attempt replaced that trigger job.
+
 A sixth failed job has no excerpt. A cut excerpt can still be `complete`, because the log
-was searched to its end. A log that GitLab Runner cut at its own limit is `truncated`.
+was searched to its end. A log is `truncated` if GitLab Runner cut it at its own limit, or
+if it does not end with the line `ERROR: Job failed` that the runner writes last. Such a
+log also loses its last lines, because they could hold a part of a secret. An empty log
+stays `complete`.
 
 ### Why a part is incomplete
 
@@ -270,7 +287,7 @@ too. Any other part names its reason, where it has one. If a later page fails, t
 | `invalid` | An answer has another form, names another pipeline, has an unknown state or does not say whether another page follows. |
 | `limit` | A limit above or the call budget left something out, also a permitted pipeline below the second level. It also stands for a list of files that GitLab cut and a log that GitLab Runner cut. |
 | `count` | An item came twice, or the number of items differs from the count of GitLab. |
-| No reason | The request failed in another way, the part was not asked for, GitLab gave no count of the files, or a log was not started within 50 seconds. |
+| No reason | The request failed in another way, the part was not asked for, GitLab gave no count of the files, a log was not started within 50 seconds, or a log lacks the line of the runner at its end. |
 
 The whole call fails in these cases:
 

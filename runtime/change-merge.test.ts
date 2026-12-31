@@ -840,7 +840,7 @@ describe("the bytes that an approval of a merge covers", declarePayload);
 function declarePayload() {
   it("write every field in a fixed order with the notices", readPayload);
 
-  it("write every field of a required job, and null for each one that is absent", readJobs);
+  it("write every field of a required job, and null for each one that is absent", readJobPayload);
 
   it.each([
     {
@@ -992,8 +992,11 @@ function readPayload() {
   expect(payloadText(payloadTerms)).toBe(expected);
 }
 
-/** Without one of the fields, another job could satisfy an approval that was given earlier. */
-function readJobs() {
+/**
+ * Require every field of a required job in the approved bytes, or another job could satisfy an
+ * approval that was given earlier.
+ */
+function readJobPayload() {
   const terms = withChecks([
     {
       kind: "job",

@@ -7,6 +7,7 @@ import {
   type TargetRules,
 } from "../policies/change-merge.ts";
 import type { Review, Section, Thread } from "../runtime/change-inspection.ts";
+import { isComplete } from "../runtime/coverage.ts";
 import type { GateResult } from "./change-gate.ts";
 
 /** Name exactly what an approval covers. Any difference needs a new approval. */
@@ -107,11 +108,6 @@ type Refusal =
   | MergeReason
   /** This part has nothing against the merge. */
   | undefined;
-
-/** Detect a part that was not read completely, so a missing item proves nothing. */
-function isIncomplete({ coverage }: Section<unknown>) {
-  return coverage !== "complete";
-}
 
 /** Refuse a change that is no longer open or that its author has not finished. */
 function stateRefusal({ state, draft }: MergeView): Refusal {
@@ -235,7 +231,7 @@ function currentApprovals({ reviews, head }: MergeView): readonly Review[] {
 
 /** Detect reviews that prove nothing, because one is missing or has no place in the order. */
 function isUnusable(reviews: Section<Review>) {
-  return isIncomplete(reviews) || reviews.items.some(isUndated);
+  return !isComplete(reviews) || reviews.items.some(isUndated);
 }
 
 /** Refuse unusable reviews, an open request for changes and too few approvals. */
@@ -264,7 +260,7 @@ function discussionRefusal({ discussions }: MergeView, adoption: MergeAdoption):
     return undefined;
   }
 
-  if (isIncomplete(discussions)) {
+  if (!isComplete(discussions)) {
     return "unreachable";
   }
 

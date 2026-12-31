@@ -59,8 +59,11 @@ const ChangeEntry = S.Struct({
   /** Receive the compared commits, or null until GitLab has prepared the comparison. */
   diff_refs: S.NullOr(
     S.Struct({
-      /** Receive the common ancestor of the target branch and the newest commit. */
-      base_sha: Revision,
+      /**
+       * Receive the common ancestor of the target branch and the newest commit, or null when GitLab
+       * knows none.
+       */
+      base_sha: S.NullOr(Revision),
     }),
   ),
 });
@@ -886,9 +889,13 @@ function pipelineReads(read: ReadAnswer, instance: RepositoryInstance) {
   };
 }
 
-/** Limit one log to 200 lines and 16 KiB, taken from its first 10 MiB. */
+/**
+ * Limit one log to 200 lines and 16 KiB, taken from its first 10 MiB. Only logs of failed jobs are
+ * read, and GitLab Runner ends each of them with the marked line.
+ */
 const excerptLimits: ExcerptLimits = {
   marker: "ERROR: Job failed",
+  endsWithMarker: true,
   scanBytes: 10 * 1024 * 1024,
   lines: 200,
   bytes: 16 * 1024,

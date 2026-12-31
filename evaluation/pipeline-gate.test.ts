@@ -426,6 +426,18 @@ function reversed<T>(items: readonly T[]): readonly T[] {
   return items.toReversed();
 }
 
+/** List an older and a newer item of one name in both ways. */
+const listOrders = [
+  {
+    name: "listed oldest first",
+    order: asListed,
+  },
+  {
+    name: "listed newest first",
+    order: reversed,
+  },
+];
+
 /** Number an earlier and a later attempt and order the list that holds them. */
 const numberings = [
   {
@@ -950,7 +962,7 @@ const neededParts = [
   },
 ];
 
-/** Leave out the parts that a collection from GitLab reports as unavailable. */
+/** Mark the parts that a collection from GitLab does not read as unavailable. */
 function asFromGitLab(inspection: ChangeInspection): ChangeInspection {
   const unread: Section<never> = {
     coverage: "unavailable",
@@ -967,15 +979,7 @@ function asFromGitLab(inspection: ChangeInspection): ChangeInspection {
 }
 
 /** Require a pass of the first inspection and incomplete coverage of the second one. */
-function expectIncompleteAfter(
-  whole: ChangeInspection,
-  lowered: ChangeInspection,
-  required: RequiredCheck,
-) {
-  const control = judgeChange(whole, policyOf(required));
-
-  const result = judgeChange(lowered, policyOf(required));
-
+function expectIncompleteAfter(control: GateResult, result: GateResult, required: RequiredCheck) {
   expectPassed(control);
 
   const incomplete = onJob("incompleteCoverage", undefined, required);
@@ -991,7 +995,13 @@ describe.each(incompleteCoverages)(
       "report incomplete coverage of $part although a green job is listed",
       /** The same evidence passes when the part is complete. */
       function requireCompletePart({ build, required }) {
-        expectIncompleteAfter(build("complete"), build(coverage), required);
+        const policy = policyOf(required);
+
+        const control = judgeChange(build("complete"), policy);
+
+        const result = judgeChange(build(coverage), policy);
+
+        expectIncompleteAfter(control, result, required);
       },
     );
 
@@ -1003,7 +1013,13 @@ describe.each(incompleteCoverages)(
 
         const lowered = asFromGitLab(build(coverage));
 
-        expectIncompleteAfter(whole, lowered, required);
+        const policy = policyOf(required);
+
+        const control = judgeChange(whole, policy);
+
+        const result = judgeChange(lowered, policy);
+
+        expectIncompleteAfter(control, result, required);
       },
     );
   },
@@ -1197,6 +1213,40 @@ it.each(jobStates)(
   },
 );
 
+/** Name the states of a later attempt that neither succeeded nor failed. */
+const unsettledNames = ["running", "queued", "skipped", "cancelled", "waiting for a person"];
+
+/** Detect one of these states. */
+function isUnsettled({ name }: (typeof jobStates)[number]) {
+  return unsettledNames.includes(name);
+}
+
+describe.each(listOrders)(
+  "with a later job, $name",
+  /** The order of the list does not say which job is newer. */
+  function judgeJobOrder({ order }) {
+    it.each(jobStates.filter(isUnsettled))(
+      "let no earlier success hide a later job: $name",
+      /** The older job alone passes. */
+      function judgeLaterJob({ changes, status, code }) {
+        const later = jobOf("5002", changes);
+
+        const pipeline = pipelineOf("901", {
+          jobs: complete(order([jobOf("5001"), later])),
+        });
+
+        const control = judgeChange(inspectionOf([pipelineOf("901")]), jobPolicy);
+
+        const result = judgeChange(inspectionOf([pipeline]), jobPolicy);
+
+        expectPassed(control);
+
+        expectJudgement(result, status, [onJob(code, later.citation)], ["workflowUnverified"]);
+      },
+    );
+  },
+);
+
 it(
   "pass the job of a child pipeline of the same commit",
   /**
@@ -1324,6 +1374,32 @@ it.each(unstartedTriggers)(
     expectPassed(control);
 
     expectJudgement(result, status, [onJob(code, trigger.citation, childJob)]);
+  },
+);
+
+describe.each(listOrders)(
+  "with a later trigger job, $name",
+  /** The order of the list does not say which trigger job is newer. */
+  function judgeTriggerOrder({ order }) {
+    it.each(unstartedTriggers)(
+      "let no earlier child hide a later trigger job that $name and started no pipeline",
+      /** The child of the older trigger job alone passes. */
+      function judgeLaterTrigger({ changes, status, code }) {
+        const green = downstreamOf("902");
+
+        const later = triggerOf("7002", null, changes);
+
+        const parent = parentOf(order([triggerOf("7001", linkTo(green)), later]));
+
+        const control = judgeChange(familyOf(green), childPolicy);
+
+        const result = judgeChange(inspectionOf([parent, green]), childPolicy);
+
+        expectPassed(control);
+
+        expectJudgement(result, status, [onJob(code, later.citation, childJob)]);
+      },
+    );
   },
 );
 
@@ -1676,6 +1752,30 @@ it(
 );
 
 it(
+  "report the edit of the CI file that stands in an incomplete list of files",
+  /** A file that was read shows the edit, although other files can be missing. */
+  function reportEditInPartialList() {
+    const file = changedFile(".gitlab-ci.yml");
+
+    const inspection = inspectionOf([pipelineOf("901")], {
+      files: {
+        coverage: "truncated",
+        items: [file],
+      },
+    });
+
+    const result = judgeChange(inspection, jobPolicy);
+
+    expectJudgement(
+      result,
+      "inconclusive",
+      [onJob("incompleteCoverage"), onJob("workflowChanged", file.citation)],
+      [],
+    );
+  },
+);
+
+it(
   "watch the CI file that the requirement names instead of the default one",
   /** An edit of the default file does not concern this requirement. */
   function watchNamedConfig() {
@@ -1804,44 +1904,47 @@ it.each<[string, readonly Pipeline[], RequiredCheck]>([
   },
 );
 
-it.each<[string, readonly Pipeline[], GatePolicy]>([
-  [
-    "pipeline",
-    [
-      pipelineOf("901"),
-      pipelineOf("901", {
-        jobs: complete([jobOf("5001", failed)]),
-      }),
-    ],
-    jobPolicy,
-  ],
-  [
-    "job",
-    [
-      pipelineOf("901", {
-        jobs: complete([jobOf("5001"), jobOf("5001", failed)]),
-      }),
-    ],
-    jobPolicy,
-  ],
-  [
-    "started pipeline",
-    [
-      startingParent,
-      downstreamOf("902"),
-      downstreamOf("902", {
-        jobs: complete([jobOf("5002", failed)]),
-      }),
-    ],
-    childPolicy,
-  ],
+/** List two states of one pipeline ID in the given order. */
+function listRepeatedPipelines(order: typeof asListed): readonly Pipeline[] {
+  return order([
+    pipelineOf("901"),
+    pipelineOf("901", {
+      jobs: complete([jobOf("5001", failed)]),
+    }),
+  ]);
+}
+
+/** List one pipeline with two states of one job ID in the given order. */
+function listRepeatedJobs(order: typeof asListed): readonly Pipeline[] {
+  return [
+    pipelineOf("901", {
+      jobs: complete(order([jobOf("5001"), jobOf("5001", failed)])),
+    }),
+  ];
+}
+
+/** List a parent and two states of its started pipeline in the given order. */
+function listRepeatedStarts(order: typeof asListed): readonly Pipeline[] {
+  return order([
+    startingParent,
+    downstreamOf("902"),
+    downstreamOf("902", {
+      jobs: complete([jobOf("5002", failed)]),
+    }),
+  ]);
+}
+
+it.each<[string, typeof listRepeatedPipelines, GatePolicy]>([
+  ["pipeline", listRepeatedPipelines, jobPolicy],
+  ["job", listRepeatedJobs, jobPolicy],
+  ["started pipeline", listRepeatedStarts, childPolicy],
 ])(
   "report incomplete coverage for two states under the same ID of a %s",
   /** Nobody can tell which of both is the later state, whatever their order in the list. */
-  function refuseRepeatedId(_name, pipelines, policy) {
-    const listed = judgeChange(inspectionOf(pipelines), policy);
+  function refuseRepeatedId(_name, listPipelines, policy) {
+    const listed = judgeChange(inspectionOf(listPipelines(asListed)), policy);
 
-    const turned = judgeChange(inspectionOf(reversed(pipelines)), policy);
+    const turned = judgeChange(inspectionOf(listPipelines(reversed)), policy);
 
     const incomplete = onJob("incompleteCoverage", undefined, policy.checks[0]);
 

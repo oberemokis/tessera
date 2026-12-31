@@ -21,6 +21,19 @@ export const unanswered: Extent = {
   coverage: "unavailable",
 };
 
+/** Describe a part whose items do not match the count of the host. */
+export const miscounted: Extent = {
+  coverage: "truncated",
+  reason: "count",
+};
+
+/** Replace a part whose items could belong to two states. */
+export const discarded: Section<never> = {
+  coverage: "unavailable",
+  reason: "changed",
+  items: [],
+};
+
 /** Translate the failures that have a reason of their own. Any other one is unanswered. */
 const failedExtents = new Map<RepositoryFailure["reason"], Extent>([
   [
@@ -109,17 +122,22 @@ function joinItems<T>(sections: readonly Section<T>[]): readonly T[] {
 }
 
 /**
- * Detect a part that lacks something.
- * @param extent Extent of the part.
- * @returns Whether a missing item permits no conclusion.
+ * Detect a part whose items were all read.
+ * @param extent Extent of the part. The part itself can be passed too.
+ * @returns Whether a missing item permits a conclusion.
  */
-export function isIncomplete({ coverage }: Extent) {
-  return coverage !== "complete";
+export function isComplete({ coverage }: Extent) {
+  return coverage === "complete";
 }
 
 /** Find the first part that lacks something. */
 function findGap(extents: readonly Extent[]) {
-  return extents.find(isIncomplete);
+  /** Detect a part that lacks something. */
+  function hasGap(extent: Extent) {
+    return !isComplete(extent);
+  }
+
+  return extents.find(hasGap);
 }
 
 /**
@@ -133,6 +151,20 @@ export function replaceItems<T>(extent: Extent, items: readonly T[]): Section<T>
     ...extent,
     items,
   };
+}
+
+/**
+ * Keep the items of a complete part, but permit no conclusion from a missing one.
+ * @param section Part to doubt. An incomplete one keeps the reason that it has.
+ * @param extent Extent whose reason explains the doubt.
+ * @returns The part, which is never complete.
+ */
+export function doubt<T>(section: Section<T>, extent: Extent): Section<T> {
+  if (!isComplete(section)) {
+    return section;
+  }
+
+  return replaceItems(truncate(extent), section.items);
 }
 
 /**

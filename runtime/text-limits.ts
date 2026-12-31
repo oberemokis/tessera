@@ -1,5 +1,5 @@
 import type { Section } from "./change-inspection.ts";
-import { isIncomplete, limited, replaceItems, type Extent } from "./coverage.ts";
+import { isComplete, limited, replaceItems, type Extent } from "./coverage.ts";
 
 /** Limit one text to 16 KiB of UTF-8, so that a single one cannot use up the total. */
 export const textLimit = 16 * 1024;
@@ -51,7 +51,7 @@ function cutText(text: string, limit: number) {
 
 /** Choose the extent of a part after its texts were limited. An earlier gap keeps its reason. */
 function extentAfter(section: Extent, hasCutText: boolean): Extent {
-  const isNewGap = hasCutText && !isIncomplete(section);
+  const isNewGap = hasCutText && isComplete(section);
 
   return isNewGap ? limited : section;
 }

@@ -2611,6 +2611,7 @@ it.live(
           );
         }
 
+        // The checks were read once by now, so only the second read is miscounted.
         servers.api.runStepAt(changeRoutes.jobs(2), 1, miscount);
 
         const record = yield* inspected(servers);

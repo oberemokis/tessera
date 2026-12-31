@@ -9,8 +9,9 @@ import type {
   Section,
   TriggerJob,
 } from "../runtime/change-inspection.ts";
+import { isComplete } from "../runtime/coverage.ts";
 import { compareNewest } from "../runtime/item-order.ts";
-import { filesAt, isComplete, text, workProblem, type Cited } from "./inspection-parts.ts";
+import { filesAt, text, workProblem, type Cited } from "./inspection-parts.ts";
 
 /** Name one trigger job on the way from the first pipeline to the required job. */
 const RequiredStep = S.Struct({
@@ -87,7 +88,7 @@ type JobProblem =
   | "incompleteCoverage"
   /** Something else than the declared source started the pipeline. */
   | "wrongWorkflow"
-  /** The change touches the file that defines the pipeline. */
+  /** The change touches the file that defines the first pipeline. */
   | "workflowChanged";
 
 /** Explain one finding against a required job. */
@@ -382,7 +383,11 @@ function listStarted(pipelines: readonly Pipeline[], link: PipelineLink): readon
   return pipelines.filter(isStarted);
 }
 
-/** Find a started pipeline among the ones that were read. An unread one leaves a gap. */
+/**
+ * Find a started pipeline among the ones that were read. The address names a single pipeline, so
+ * `selectNewest` never chooses between two here. It only turns an unread pipeline and one that was
+ * recorded twice into incomplete evidence.
+ */
 function findStarted(
   pipelines: readonly Pipeline[],
   link: PipelineLink,
@@ -411,6 +416,8 @@ function followStep(
     return Result.fail(citedFinding(workProblem(trigger) ?? "missing", trigger));
   }
 
+  // From here on the required job alone judges the started pipeline. A trigger job can succeed as
+  // soon as the pipeline exists, and it can fail for another job, so its state proves nothing.
   const problem = linkProblem(downstream, way, step);
 
   if (problem) {
@@ -513,7 +520,10 @@ function coveredPipelines({ pipelines, files }: ChangeInspection) {
 /** Name the file that defines a pipeline unless the project sets another one. */
 const defaultConfigPath = ".gitlab-ci.yml";
 
-/** Report every change of the file that defines the pipeline, because its jobs judge themselves. */
+/**
+ * Report every change of the file that defines the first pipeline, because its jobs judge
+ * themselves. The requirement does not name the file of a started pipeline, so nobody watches it.
+ */
 function reportConfigEdits(
   inspection: ChangeInspection,
   { configPath = defaultConfigPath }: RequiredJob,
@@ -555,14 +565,16 @@ function judgeCounted(counted: CountedJob, edits: readonly JobFinding[]): JobJud
 }
 
 /**
- * Judge one required job for the commit, without any request of its own. Only the newest pipeline
- * of the commit, the project and the source counts, and in it only the newest attempt of the job.
- * An older success therefore never hides a later result. A started pipeline is never the first one.
- * Each trigger job on the way must lead to a pipeline that was read, in the declared project. In a
- * project that the way visited before, it must also run for the same commit as there. The state of
- * the pipeline itself proves nothing, because the host can pass it without the job.
+ * Judge one required job for the commit, without any request of its own. The first pipeline is the
+ * newest one of the commit, the project and the source. Only this one counts, and in it only the
+ * newest attempt of the job. An older success therefore never hides a later result. A started
+ * pipeline is never the first one. Each trigger job on the way must lead to a pipeline that was
+ * read, in the declared project. In a project that the way visited before, it must also run for the
+ * same commit as there. The state of the pipeline itself proves nothing, because the host can pass
+ * it without the job.
  *
- * A change of the file that defines the pipeline is a finding beside any result of the job.
+ * A change of the file that defines the first pipeline is a finding beside any result of the job.
+ * The file that defines a started pipeline is not watched.
  */
 export function judgeJob(
   inspection: ChangeInspection,

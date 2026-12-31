@@ -1,6 +1,20 @@
 import { Effect, Result } from "effect";
+import type { RepositoryReference } from "../core/repository.ts";
 import type { ChangeReader, ChangeState } from "./change-inspection.ts";
 import { RepositoryFailure, type VerifiedRead } from "./repository-host.ts";
+
+/**
+ * Detect a reference that names a change. A link to any other page is refused by the lookup.
+ * @param reference Untrusted reference of a request.
+ * @returns Whether the reference can only concern a change.
+ */
+export function namesChange(reference: RepositoryReference) {
+  if (reference.kind === "link") {
+    return true;
+  }
+
+  return reference.kind === "alias" && reference.change !== undefined;
+}
 
 /** Accept a comparison of identities, or report that the host now names another repository. */
 function requireSame(

@@ -223,8 +223,8 @@ function forms(): readonly Form[] {
   return [
     ...["ghp", "gho", "ghu", "ghs", "ghr"].map(githubForm),
     tokenForm("a fine grained token", ["github", "pat", "B".repeat(22), "C".repeat(59)], "_"),
-    tokenForm("a GitLab token", ["glpat", "D".repeat(20)], "-"),
     ...[
+      "glpat",
       "gloas",
       "gldt",
       "glrt",
@@ -239,7 +239,13 @@ function forms(): readonly Form[] {
       "glsoat",
       "glffct",
       "glhcat",
+      "glrct",
+      "glsat",
+      "gliamat",
+      "gliamrt",
+      "gliamac",
     ].map(gitlabForm),
+    tokenForm("a registration token of a runner", ["GR1348941", value("D")], ""),
     assignmentForm("_gitlab_session="),
     ...["xoxb", "xoxp", "xoxa", "xoxr", "xoxs"].map(slackForm),
     tokenForm("an npm token", ["npm", "F".repeat(36)], "_"),
@@ -516,6 +522,9 @@ function prefixed(streamAndMark: string, text: string) {
   return `2026-12-31T10:49:03.542551Z ${streamAndMark}${text}`;
 }
 
+/** Count the bytes of a line that arrive before a cut: its prefix and a part of its text. */
+const receivedOfNextLine = 40;
+
 it.each<[string, readonly string[], string]>([
   ["a line of the output", [prefixed("01O ", "required check")], "required check"],
   ["a line of the error stream", [prefixed("01E ", "required check")], "required check"],
@@ -696,11 +705,9 @@ it.each<[string, readonly string[], readonly string[]]>([
 
     const text = [received, prefixed("01O+", tokenRest), "\n"].join("");
 
-    // The cut falls inside the continued line, behind its prefix and a part of its text.
-    const receivedOfContinuation = 40;
-
+    // The cut falls inside the continued line.
     const excerpt = await excerptOfText(text, {
-      scanBytes: encoded(received).byteLength + receivedOfContinuation,
+      scanBytes: encoded(received).byteLength + receivedOfNextLine,
     });
 
     expectAbsent(excerpt, tokenStart);
@@ -709,8 +716,16 @@ it.each<[string, readonly string[], readonly string[]]>([
   },
 );
 
-/** Hold the first sentence of GitLab Runner when a log reaches the limit of the runner. */
-const limitReached = "Job's log exceeded limit of 4194304 bytes.";
+/** Hold the usual limit of the runner for the bytes of a log. */
+const runnerLimit = 4 * mebibyte;
+
+/** Write the first sentence of GitLab Runner when a log reaches the limit of the runner. */
+function limitSentence(bytes: number) {
+  return `Job's log exceeded limit of ${bytes} bytes.`;
+}
+
+/** Hold that sentence with the usual limit. */
+const limitReached = limitSentence(runnerLimit);
 
 /** Hold the second sentence, which the runner writes on a line of its own. */
 const outputDropped = "Job execution will continue but no more output will be collected.";
@@ -719,8 +734,12 @@ const outputDropped = "Job execution will continue but no more output will be co
  * Write the notice of the runner as it follows the cut line, without a time or a stream. A real
  * installation writes it in color.
  */
-function limitNotice(color = `${escape}[33;1m`, reset = `${escape}[0;m`) {
-  return `\n${color}${limitReached}\n${outputDropped}${reset}\n`;
+function limitNotice({
+  color = `${escape}[33;1m`,
+  reset = `${escape}[0;m`,
+  bytes = runnerLimit,
+} = {}) {
+  return `\n${color}${limitSentence(bytes)}\n${outputDropped}${reset}\n`;
 }
 
 it.each<[string, readonly string[], string, readonly string[]]>([
@@ -750,8 +769,19 @@ it.each<[string, readonly string[], string, readonly string[]]>([
   [
     "the notice has no color",
     [prefixed("01O ", "one"), prefixed("01E ", "two"), prefixed("01O ", `with ${tokenStart}`)],
-    limitNotice("", ""),
+    limitNotice({
+      color: "",
+      reset: "",
+    }),
     ["one"],
+  ],
+  [
+    "the notice names another limit",
+    [prefixed("01O ", "one"), prefixed("01O ", "two"), prefixed("01O ", `with ${tokenStart}`)],
+    limitNotice({
+      bytes: 8 * mebibyte,
+    }),
+    ["one", "two"],
   ],
   [
     "the notice has no line feed at its end",
@@ -781,7 +811,7 @@ const openKeyLog = [
 ].join("\n");
 
 /** Count the bytes of that log and of a part of the line behind it. */
-const cutInsideNextLine = encoded(`${openKeyLog}\n`).byteLength + 40;
+const cutInsideNextLine = encoded(`${openKeyLog}\n`).byteLength + receivedOfNextLine;
 
 it.each<[string, string, Partial<ExcerptLimits>]>([
   [
@@ -815,6 +845,135 @@ it(
     const excerpt = await excerptOfText(text);
 
     expectLines(excerpt, ["one", limitReached, outputDropped, "two"]);
+  },
+);
+
+/** Hold the text of the line with which GitLab Runner ends the log of a failed job. */
+const jobFailed = "ERROR: Job failed: exit code 1";
+
+/** Write that line as the runner does, in color and without its line feed. */
+const jobFailedLine = prefixed("00O ", `${escape}[31;1m${jobFailed}${escape}[0;m`);
+
+/** Hold lines of two streams, so that a cut shows whether each stream lost its last line. */
+const twoStreams = [prefixed("01O ", "one"), prefixed("01E ", "two"), prefixed("01E ", "three")];
+
+/** Hold a log whose marked line is followed by other lines. */
+const innerMarkerLog = [
+  prefixed("01O ", "one"),
+  prefixed("01O ", "ERROR: Job failed"),
+  prefixed("01E ", "two"),
+  prefixed("01E ", "three"),
+  prefixed("01O ", `with ${tokenStart}`),
+  "",
+].join("\n");
+
+/** Take the excerpt of a GitLab log, whose every whole form ends with the failure of the job. */
+function excerptOfFailedJob(text: string) {
+  return excerptOfText(text, {
+    marker: "ERROR: Job failed",
+    endsWithMarker: true,
+  });
+}
+
+/** Require the coverage of a log that lost its end without a known reason, with its lines. */
+function expectCutWithoutReason(excerpt: Excerpt, lines: readonly string[]) {
+  expectEqual(
+    [excerpt.coverage, excerpt.reason, linesOf(excerpt)],
+    ["truncated", undefined, lines],
+  );
+}
+
+it(
+  "keep every line of a log that ends with the failure of the job",
+  /** The line of the runner and its line feed show that nothing is missing. */
+  async function keepEndedLog() {
+    const text = [prefixed("01O ", "one"), prefixed("01E ", "two"), jobFailedLine, ""].join("\n");
+
+    const excerpt = await excerptOfFailedJob(text);
+
+    expectLines(excerpt, ["one", "two", jobFailed]);
+  },
+);
+
+it.each<[string, string, readonly string[], string]>([
+  [
+    "stops inside an address before its host",
+    [...twoStreams, prefixed("01O ", `cloning https://ci:${value("W")}`)].join("\n"),
+    ["one", "two"],
+    "WWW",
+  ],
+  [
+    "stops behind a line that no line continues",
+    [...twoStreams, prefixed("01O ", `with ${tokenStart}`), ""].join("\n"),
+    ["one", "two"],
+    tokenStart,
+  ],
+  [
+    "stops inside the failure line, before its line feed",
+    [...twoStreams, prefixed("01O ", `with ${tokenStart}`), jobFailedLine].join("\n"),
+    ["one", "two"],
+    tokenStart,
+  ],
+  [
+    "has no GitLab prefixes and stops inside a line",
+    ["one", "two", `with ${tokenStart}`].join("\n"),
+    ["one", "two"],
+    tokenStart,
+  ],
+  [
+    "names the failure only before other lines",
+    innerMarkerLog,
+    ["one", "ERROR: Job failed", "two"],
+    tokenStart,
+  ],
+])(
+  "report a cut without a reason when a log that must end with the marker %s",
+  /** The missing end can hold the rest of a credential, so the open lines go. */
+  async function dropUnendedLog(_name, text, kept, hidden) {
+    const excerpt = await excerptOfFailedJob(text);
+
+    expectAbsent(excerpt, hidden);
+
+    expectCutWithoutReason(excerpt, kept);
+  },
+);
+
+it(
+  "keep an empty log that must end with the marker complete",
+  /** A log without any byte has no line that could lack the marker. */
+  async function keepEmptyLog() {
+    const excerpt = await excerptOfFailedJob("");
+
+    expectEqual(excerpt, {
+      coverage: "complete",
+      text: "",
+    });
+  },
+);
+
+it(
+  "report the limit of the runner for a log that must end with the marker",
+  /** The notice of the runner explains the missing end. */
+  async function keepRunnerReason() {
+    const lines = [...twoStreams, prefixed("01O ", `with ${tokenStart}`)];
+
+    const excerpt = await excerptOfFailedJob(`${lines.join("\n")}${limitNotice()}`);
+
+    expectAbsent(excerpt, tokenStart);
+
+    expectCut(excerpt, ["one", "two"]);
+  },
+);
+
+it(
+  "keep a log without such an end complete when it need not end with the marker",
+  /** Only the provider knows that its logs end with the marker. */
+  async function keepUnmarkedEnd() {
+    const excerpt = await excerptOfText(innerMarkerLog, {
+      marker: "ERROR: Job failed",
+    });
+
+    expectLines(excerpt, ["one", "ERROR: Job failed", "two", "three", `with ${tokenStart}`]);
   },
 );
 

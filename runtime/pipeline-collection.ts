@@ -1,45 +1,39 @@
 import { isDeepStrictEqual } from "node:util";
 import { Clock, Effect, Result } from "effect";
 import { ReferenceRejected, type RepositoryChange } from "../core/repository.ts";
-import {
-  attachExcerpts,
-  compareLists,
-  discarded,
-  doubt,
-  hasFailed,
-  logLimit,
-  logStartLimit,
-  miscounted,
-  namesChange,
-  readExcerpts,
-  readLists,
-  stopAfterRateLimit,
-  type Candidate,
-  type ChangedFile,
-  type ChangeInspection,
-  type Citation,
-  type Excerpt,
-  type Page,
-  type Pipeline,
-  type PipelineJob,
-  type PipelineLink,
-  type Reading,
-  type ReadPage,
-  type Section,
-  type TriggerJob,
+import { namesChange } from "./change-identity.ts";
+import type {
+  Candidate,
+  ChangedFile,
+  ChangeInspection,
+  Citation,
+  Excerpt,
+  Page,
+  Pipeline,
+  PipelineJob,
+  PipelineLink,
+  ReadPage,
+  Section,
+  TriggerJob,
 } from "./change-inspection.ts";
 import {
+  discarded,
+  doubt,
   failedExtent,
-  isIncomplete,
+  isComplete,
   joinSections,
   limited,
+  miscounted,
   recordFailure,
   replaceItems,
   unanswered,
   whole,
   type Extent,
 } from "./coverage.ts";
+import { compareLists, readLists, type Reading } from "./host-lists.ts";
 import { compareNewest } from "./item-order.ts";
+import { attachExcerpts, hasFailed, logLimit, logStartLimit, readExcerpts } from "./job-logs.ts";
+import { stopAfterRateLimit } from "./rate-limit.ts";
 import {
   readWithLookup,
   RepositoryFailure,
@@ -77,7 +71,10 @@ export type ListedChange = {
   /** Name the branch that would receive the change. */
   readonly targetBranch: string;
 
-  /** Receive the common ancestor that the files are compared with, or null before it is known. */
+  /**
+   * Receive the common ancestor that the files are compared with. It is null until the host has
+   * prepared the comparison, and also when the host knows no such commit.
+   */
   readonly comparisonBase: Candidate["comparisonBase"];
 
   /** Receive the number of changed files. */
@@ -169,8 +166,9 @@ export type PipelineReader = {
 /** Configure which projects a collection may ask. */
 export type PipelineOptions = {
   /**
-   * Optionally list the identifiers of further projects whose downstream pipelines may be read. The
-   * target and the source of the change are always permitted. This is trusted configuration like
+   * Optionally list the identifiers of further projects whose pipelines may be read together with
+   * their jobs and logs, whether the merge request lists the pipeline or a trigger job started it.
+   * The target and the source of the change are always permitted. This is trusted configuration like
    * the host and never comes from a request, because the access of a caller is checked for the
    * target alone.
    *
@@ -797,11 +795,17 @@ const lookAgain = Effect.fn(function* (
     return candidateLook;
   }
 
+  const list = yield* compareLists(scope.source, pipelineList(scope), readings.list);
+
+  const jobs = yield* compareJobs(scope, readings.followed);
+
+  const started = yield* compareStarted(scope, readings);
+
   const look: SecondLook = {
     ...candidateLook,
-    list: yield* compareLists(scope.source, pipelineList(scope), readings.list),
-    jobs: yield* compareJobs(scope, readings.followed),
-    started: yield* compareStarted(scope, readings),
+    list,
+    jobs,
+    started,
   };
 
   return look;
@@ -947,16 +951,16 @@ function newestAttempts(attempts: readonly JobAttempt[]) {
 }
 
 /** Mark the attempts of a list, or leave every mark open if the list can lack a later attempt. */
-function markAttempts<T extends JobAttempt>(attempts: readonly T[], isOrdered: boolean) {
+function markAttempts<T extends JobAttempt>(attempts: readonly T[], isCompleteList: boolean) {
   const newest = newestAttempts(attempts);
 
   /** Compare one attempt with the newest one of its name. */
   function mark(attempt: T) {
-    const isReplaced = newest.get(attempt.name) !== attempt.citation.id;
+    const hasLaterAttempt = newest.get(attempt.name) !== attempt.citation.id;
 
     return {
       ...attempt,
-      superseded: isOrdered ? isReplaced : null,
+      superseded: isCompleteList ? hasLaterAttempt : null,
     };
   }
 
@@ -965,9 +969,9 @@ function markAttempts<T extends JobAttempt>(attempts: readonly T[], isOrdered: b
 
 /** Mark every attempt that a later one replaced. An incomplete list can lack the later one. */
 function markSuperseded<T extends JobAttempt>(section: Section<T>) {
-  const isOrdered = !isIncomplete(section);
+  const isCompleteList = isComplete(section);
 
-  return replaceItems(section, markAttempts(section.items, isOrdered));
+  return replaceItems(section, markAttempts(section.items, isCompleteList));
 }
 
 /** Describe a part that was never asked for. */
@@ -1048,23 +1052,118 @@ function jobsOf({ jobs }: Pipeline) {
   return jobs.items;
 }
 
-/** Rank a job that counts before an attempt that a later one replaced. */
-function supersededRank({ superseded }: PipelineJob) {
-  return superseded === true ? 1 : 0;
+/** Receive the mark that compares an attempt of a job or a trigger job with the later ones. */
+type MarkedAttempt = Pick<PipelineJob, "superseded">;
+
+/** Detect an attempt that a later one replaced. */
+function isReplaced({ superseded }: MarkedAttempt) {
+  return superseded === true;
 }
 
-/** Order the jobs that count first. Jobs of the same rank keep the order of the reads. */
-function compareSupersededMarks(left: PipelineJob, right: PipelineJob) {
-  return supersededRank(left) - supersededRank(right);
+/** Detect an attempt that counts. An open mark names no later attempt, so it counts too. */
+function isCounted(attempt: MarkedAttempt) {
+  return !isReplaced(attempt);
 }
 
-/** Select the failed jobs whose logs are read, up to the limit of logs. */
-function selectFailedJobs(pipelines: readonly Pipeline[]) {
-  return pipelines
-    .flatMap(jobsOf)
-    .filter(hasFailed)
-    .toSorted(compareSupersededMarks)
-    .slice(0, logLimit);
+/** Name the group of a pipeline, in which only the newest one is current. */
+function groupOf({ projectId, source }: Pipeline) {
+  return JSON.stringify([projectId, source]);
+}
+
+/**
+ * Select the newest pipeline of the head for each project and source. A pipeline of another commit
+ * belongs to no group, so it never displaces one of the head. A started pipeline has none either,
+ * because only its trigger job shows whether it is current.
+ */
+function selectNewestOfHead(pipelines: readonly Pipeline[], head: string): readonly Pipeline[] {
+  const newest = new Map<string, Pipeline>();
+
+  /** Detect a pipeline of the head that no trigger job started. */
+  function isOfHead({ sha, kind }: Pipeline) {
+    return sha === head && kind !== "downstream";
+  }
+
+  for (const pipeline of pipelines.filter(isOfHead).toSorted(comparePipelines)) {
+    const group = groupOf(pipeline);
+
+    if (!newest.has(group)) {
+      newest.set(group, pipeline);
+    }
+  }
+
+  return [...newest.values()];
+}
+
+/** List the identifiers of the pipelines that the counted trigger jobs of a pipeline started. */
+function startedIds({ triggers }: Pipeline): ReadonlySet<string> {
+  const ids = new Set<string>();
+
+  for (const { downstream } of triggers.items.filter(isCounted)) {
+    if (downstream) {
+      ids.add(downstream.pipelineId);
+    }
+  }
+
+  return ids;
+}
+
+/** List the recorded pipelines that the counted trigger jobs of a pipeline started. */
+function startedBy(parent: Pipeline, pipelines: readonly Pipeline[]): readonly Pipeline[] {
+  const ids = startedIds(parent);
+
+  /** Detect a pipeline that one of these trigger jobs started. */
+  function isStarted(pipeline: Pipeline) {
+    return ids.has(idOf(pipeline));
+  }
+
+  return pipelines.filter(isStarted);
+}
+
+/**
+ * Select the current pipelines: the newest one of the head for each project and source, and every
+ * one below it that a counted trigger job started. The others keep results that something newer
+ * replaced. The current ones stay in the order of the reads.
+ */
+function selectCurrent(pipelines: readonly Pipeline[], head: string): readonly Pipeline[] {
+  const current = new Set(selectNewestOfHead(pipelines, head));
+
+  // A set also visits what is added during the loop, so this reaches every level once.
+  for (const parent of current) {
+    for (const started of startedBy(parent, pipelines)) {
+      current.add(started);
+    }
+  }
+
+  /** Detect a pipeline that was reached. */
+  function isCurrent(pipeline: Pipeline) {
+    return current.has(pipeline);
+  }
+
+  return pipelines.filter(isCurrent);
+}
+
+/**
+ * Select the failed jobs whose logs are read, up to the limit of logs. The attempts that count in a
+ * current pipeline come first, then those that count in an older one, and last the replaced ones.
+ * Jobs of one rank keep the order of the reads.
+ */
+function selectFailedJobs(pipelines: readonly Pipeline[], head: string) {
+  const current = selectCurrent(pipelines, head);
+
+  /** Detect a pipeline that something newer replaced. */
+  function isOlder(pipeline: Pipeline) {
+    return !current.includes(pipeline);
+  }
+
+  const older = pipelines.filter(isOlder);
+
+  const ranked = [
+    ...current.flatMap(jobsOf).filter(isCounted),
+    ...older.flatMap(jobsOf).filter(isCounted),
+    ...pipelines.flatMap(jobsOf).filter(isReplaced),
+  ];
+
+  return ranked.filter(hasFailed).slice(0, logLimit);
 }
 
 /** Add the excerpts to the jobs of every pipeline. */
@@ -1087,6 +1186,7 @@ function withExcerpts(
 const quoteFailures = Effect.fn(function* (
   { source, reader }: Scope,
   pipelines: Section<Pipeline>,
+  head: string,
   latestStart: number,
 ) {
   /** Read the log of one job. */
@@ -1098,7 +1198,7 @@ const quoteFailures = Effect.fn(function* (
     });
   }
 
-  const failed = selectFailedJobs(pipelines.items);
+  const failed = selectFailedJobs(pipelines.items, head);
 
   const excerpts = yield* readExcerpts(failed, readJobLog, latestStart);
 
@@ -1155,6 +1255,7 @@ const collectPipelines = Effect.fn(function* (
   const quoted = yield* quoteFailures(
     scope,
     settlePipelines(pipelines, look),
+    first.change.head,
     started + logStartLimit,
   );
 
@@ -1181,7 +1282,8 @@ const collectPipelines = Effect.fn(function* (
  * started pipelines two levels deep. It then looks at everything except the files again, also at
  * the started pipelines. If something moved, it discards the whole attempt and collects once more,
  * provided that at most 40 seconds passed. A part that moves again is `unavailable` with the reason
- * `changed`. Last it quotes the logs of at most five failed or timed out jobs, redacted.
+ * `changed`. Last it quotes the logs of at most five failed or timed out jobs, redacted. Jobs that
+ * count in a current pipeline come first, then those of older pipelines, then replaced attempts.
  *
  * Missing evidence is recorded as the coverage of its part. A pipeline of another commit in the
  * list of the merge request stays without its jobs. A started pipeline is read whatever its commit
@@ -1204,7 +1306,8 @@ const collectPipelines = Effect.fn(function* (
  * @param host Trusted configuration of the lookup.
  * @param reader Translation of the provider, built for the installation of the target.
  * @param request Caller and reference, which must name a merge request.
- * @param options Further projects whose downstream pipelines may be read. They are trusted
+ * @param options Further projects whose pipelines may be read together with their jobs and logs,
+ * whether the merge request lists the pipeline or a trigger job started it. They are trusted
  * configuration like the host and never come from a request, because the access of the caller is
  * checked for the target alone.
  * @returns The verified identities and the evidence about them.
