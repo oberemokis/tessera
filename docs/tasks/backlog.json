@@ -3607,7 +3607,38 @@
       "problem": "A green status may belong to a different commit or incomplete pipeline.",
       "goal": "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
       "rationale": "External evidence must remain attributable to the correct account, source and revision.",
-      "outputs": ["evaluation/", "docs/reports.json#/G-03"],
+      "outputs": [
+        "docs/git-hosting.md",
+        "docs/reports.json#/G-03",
+        "evaluation/README.md",
+        "evaluation/change-gate.ts",
+        "evaluation/inspection-parts.ts",
+        "evaluation/merge-decision.ts",
+        "evaluation/pipeline-gate.test.ts",
+        "evaluation/pipeline-gate.ts",
+        "orchestration/change-merge.ts",
+        "policies/change-merge.test.ts",
+        "policies/change-merge.ts",
+        "runtime/README.md",
+        "runtime/change-identity.ts",
+        "runtime/change-inspection.test.ts",
+        "runtime/change-inspection.ts",
+        "runtime/change-merge.test.ts",
+        "runtime/change-merge.ts",
+        "runtime/coverage.ts",
+        "runtime/gitlab-pipelines.test.ts",
+        "runtime/gitlab-pipelines.ts",
+        "runtime/host-lists.ts",
+        "runtime/item-order.ts",
+        "runtime/job-logs.ts",
+        "runtime/log-excerpt.test.ts",
+        "runtime/log-excerpt.ts",
+        "runtime/pipeline-collection.ts",
+        "runtime/rate-limit.ts",
+        "runtime/repository-evidence.test.ts",
+        "runtime/repository-host.ts",
+        "runtime/text-limits.ts"
+      ],
       "acceptance": [
         "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
         "Diagnose a failed job and distinguish missing, forbidden, empty and stale results. Accept only the required checks for the exact revision.",
@@ -3653,7 +3684,45 @@
         "docs/specs/mcp.json#/verification/4",
         "docs/specs/mcp.json#/verification/0"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-03:AC-01",
+          "revision": "fe34810198df3adacb4274a174cbee7adca623fd",
+          "result": "pass",
+          "check": "Collect a merge request from a controlled server with the target named by its path and a further project by its number, and compare the parts, citations and links; put synthetic credentials into a log, also over continued lines.",
+          "artifact": "docs/reports.json#/G-03/01"
+        },
+        {
+          "acceptance_id": "G-03:AC-02",
+          "revision": "fe34810198df3adacb4274a174cbee7adca623fd",
+          "result": "pass",
+          "check": "Judge a required job that is failed, missing, refused, in an empty list, of an older commit or in moved evidence, and compare the findings.",
+          "artifact": "docs/reports.json#/G-03/01"
+        },
+        {
+          "acceptance_id": "G-03:AC-03",
+          "revision": "fe34810198df3adacb4274a174cbee7adca623fd",
+          "result": "pass",
+          "check": "Read an empty list, an inaccessible project and a failed pipeline from the controlled server and from gitlab.com.",
+          "artifact": "docs/reports.json#/G-03/01"
+        },
+        {
+          "acceptance_id": "G-03:AC-04",
+          "revision": "fe34810198df3adacb4274a174cbee7adca623fd",
+          "result": "pass",
+          "check": "Judge a green pipeline of another commit and a green trigger job whose started pipeline lacks the job, ran for another commit of the same project, was not read or does not exist.",
+          "artifact": "docs/reports.json#/G-03/01"
+        },
+        {
+          "acceptance_id": "G-03:AC-05",
+          "revision": "fe34810198df3adacb4274a174cbee7adca623fd",
+          "result": "pass",
+          "check": "Change the head between two pages once and in every attempt; retry a job after a success and after a failure and reverse the order of the list.",
+          "artifact": "docs/reports.json#/G-03/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-03/01",
+      "verified_revision": "fe34810198df3adacb4274a174cbee7adca623fd",
       "scope": "planned",
       "area": "G"
     },
