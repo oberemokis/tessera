@@ -75,9 +75,12 @@ import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture, type Scenario } from "./runtime/service-fixture.ts";
 import {
   interceptedOptions,
+  inventedSession,
   listsMessages,
+  listsSessions,
   readsSession,
   rewritingReplies,
+  shownTree,
 } from "./runtime/transport-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
@@ -2149,52 +2152,23 @@ function listedChild(id: string, parentID: string, directory: string) {
   };
 }
 
-/** Sessions that the transport of a test adds to those of the service. */
-type ShownTree = {
-  /** Identify a real session that answers the interrupt of an invented one. */
-  readonly standIn: string;
-
-  /** Hold the children of each session whose list the test replaces. */
-  readonly lists: ReadonlyMap<string, readonly ReturnType<typeof listedChild>[]>;
-
-  /** Name the sessions that work until they are interrupted. */
-  readonly working: readonly string[];
-};
-
-/** Read the activity reply, which names each working session by its ID. */
-const activityReply = S.Struct({
-  /** Hold the entry of each working session. */
-  data: S.Record(S.String, S.Unknown),
-});
-
-/** Name one working session as the service lists its activity. */
-function runningEntry(session: string): [string, unknown] {
-  return [
-    session,
-    {
-      type: "running",
-    },
-  ];
-}
-
-/** Say in the reply to an interrupt that its target was working. */
-function reportWorking(name: string, value: unknown) {
-  return name === "interrupted" ? true : value;
-}
+/** Ask for one page of a list of children, as the shared fake asks a case. */
+type ChildQuery = Parameters<Parameters<typeof shownTree>[1]["answerList"]>[0];
 
 /**
- * Show sessions below the prompted one that only the transport of a test knows.
- * @param options - Service connection for this run.
- * @param tree - Lists to replace and sessions that work until they are interrupted.
- * @returns Options that show these sessions and the targets of all interrupts.
+ * Replace the lists of children of some sessions. The archived part of each one is empty.
+ * @param lists - Children of each session whose list the case replaces.
+ * @returns An answer for the replaced lists, which leaves every other list to the service.
  */
-function shownSessions(options: Options, { standIn, lists, working }: ShownTree) {
-  const interrupted: string[] = [];
+function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof listedChild>[]>) {
+  /** Answer one page of a replaced list. */
+  function answerList({ parentID, archived }: ChildQuery) {
+    const children = lists.get(parentID);
 
-  const busy = new Set(working);
+    if (!children) {
+      return undefined;
+    }
 
-  /** Answer one replaced list, whose archived part is empty. */
-  function replacedList(children: readonly ReturnType<typeof listedChild>[], archived: boolean) {
     return Response.json({
       data: archived ? [] : children,
       cursor: {
@@ -2203,59 +2177,7 @@ function shownSessions(options: Options, { standIn, lists, working }: ShownTree)
     });
   }
 
-  /** Add the sessions that still work to the activity of the real ones. */
-  async function addWorking(reply: Response) {
-    const { data } = S.decodeUnknownSync(activityReply)(await reply.json());
-
-    return Response.json({
-      data: {
-        ...data,
-        ...Object.fromEntries([...busy].map(runningEntry)),
-      },
-    });
-  }
-
-  /** Record an interrupt and let its target rest from then on. */
-  async function hearInterrupt(target: string, request: Request, send: () => Promise<Response>) {
-    interrupted.push(target);
-
-    const wasWorking = busy.delete(target);
-
-    const isInvented = target.startsWith("ses_invented");
-
-    // The service does not know an invented session, so a real one answers for it.
-    const reply = isInvented
-      ? await fetch(new Request(request.url.replace(target, standIn), request))
-      : await send();
-
-    return wasWorking ? Response.json(JSON.parse(await reply.text(), reportWorking)) : reply;
-  }
-
-  /** Answer for the shown sessions and send every other request to the service. */
-  async function showTree(request: Request, send: () => Promise<Response>) {
-    const { pathname, searchParams } = new URL(request.url);
-
-    const listsSessions = request.method === "GET" && pathname === "/api/session";
-
-    const children = listsSessions ? lists.get(searchParams.get("parentID") ?? "") : undefined;
-
-    if (children) {
-      return replacedList(children, searchParams.has("archived"));
-    }
-
-    const target = pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/u)?.[1];
-
-    if (target !== undefined) {
-      return hearInterrupt(target, request, send);
-    }
-
-    return pathname === "/api/session/active" ? addWorking(await send()) : send();
-  }
-
-  return {
-    options: interceptedOptions(options, showTree),
-    interrupted,
-  };
+  return answerList;
 }
 
 /** Require one interrupt for each of these sessions and none for any other. */
@@ -2359,17 +2281,137 @@ function expectCancelledAttempts(observed: readonly string[], expected: readonly
   expect(observed).toEqual(expected);
 }
 
+/**
+ * Step an interrupt through a client that loses its reply, then connect to the database again.
+ * @param context - Operations of the harness under test.
+ * @param ticket - Interrupt ticket issued by the original client.
+ * @param options - Service connection for the simulated disconnect.
+ * @param sendInterrupt - Reject before dispatch or send and let the client lose the reply.
+ * @returns How the step ended, the run after it and the disconnected client with its live counter.
+ */
+async function loseInterrupt(
+  { step, reconnect, read }: HarnessContext,
+  ticket: HarnessTicket,
+  options: Options,
+  sendInterrupt: typeof fetch,
+) {
+  const { disconnected, interrupts } = interruptClient(options, sendInterrupt);
+
+  const outcomes = await Promise.allSettled([step(ticket, disconnected)]);
+
+  await reconnect();
+
+  return {
+    outcomes,
+    pending: await read(),
+    disconnected,
+    interrupts,
+  };
+}
+
+/** The client learned nothing about its interrupt, and the cancellation is under way. */
+function expectInterruptLost(observed: Awaited<ReturnType<typeof loseInterrupt>>, reason: string) {
+  expectStepEnds(observed.outcomes, [failedFor(reason)]);
+
+  expectHarnessState(observed.pending, {
+    status: "stopping",
+    pending: {
+      _tag: "cancelling",
+    },
+  });
+}
+
+/**
+ * Reach an agent whose prompt the provider holds.
+ * @param context - Operations of the harness under test.
+ * @param host - Client that started this run.
+ * @param service - Provider fixture with the connection and the request signal.
+ * @returns The last observation and the name of the attempt at the runtime.
+ */
+async function reachWorkingAgent(
+  { database, until }: HarnessContext,
+  host: HarnessHost,
+  service: {
+    /** Connect to the isolated service. */
+    options: Options;
+
+    /** Resolve when the provider receives the request. */
+    waitForRequest: () => Promise<void>;
+  },
+) {
+  const active = await until(host, "observe");
+
+  await service.waitForRequest();
+
+  const handle = await database().runPromise(submittedAttempt(active, service.options.workspace));
+
+  return {
+    active,
+    handle,
+  };
+}
+
+/**
+ * Step a requested interruption and read what that step left behind.
+ * @param context - Operations of the harness under test.
+ * @param requested - Ticket of the pending interruption.
+ * @param host - Client that steps it.
+ * @param target - Attempt that the interruption is for.
+ * @returns The ticket of the step, the run after it and the attempts with a saved cancellation.
+ */
+async function passInterruptionOn(
+  { database, read, step }: HarnessContext,
+  requested: HarnessTicket,
+  host: HarnessHost,
+  target: Target,
+) {
+  const stopping = await step(requested, host);
+
+  return {
+    stopping,
+    state: await read(host),
+    cancelled: await database().runPromise(cancelledAttempts(target)),
+  };
+}
+
+/** The step saved the cancellation of exactly these attempts and handed it on. */
+function expectPassedOn(
+  observed: Awaited<ReturnType<typeof passInterruptionOn>>,
+  cancelled: readonly string[],
+) {
+  expectHarnessState(observed.state, {
+    ticket: observed.stopping,
+    status: "stopping",
+    pending: {
+      _tag: "draining",
+    },
+  });
+
+  expectCancelledAttempts(observed.cancelled, cancelled);
+}
+
+/** Describe a step that gives its caller a failure with this reason. */
+function failedFor(reason: string) {
+  return {
+    status: "rejected",
+    reason: {
+      reason,
+    },
+  };
+}
+
+/** Each step ends for its caller as described, and no other step was made. */
+function expectStepEnds(
+  observed: readonly PromiseSettledResult<HarnessTicket>[],
+  expected: readonly object[],
+) {
+  expect(observed).toMatchObject(expected);
+}
+
 /** Reconcile a lost interrupt before and after the runtime accepts it. */
-function interruptRecovery({
-  database,
-  connection,
-  reconnect,
-  start,
-  read,
-  step,
-  cancel,
-  until,
-}: HarnessContext) {
+function interruptRecovery(context: HarnessContext) {
+  const { database, connection, reconnect, start, read, step, cancel, until } = context;
+
   /**
    * Cancel only after the external provider has received the in-flight request.
    * @param host - Client that started this run.
@@ -2396,42 +2438,6 @@ function interruptRecovery({
     };
   }
 
-  /**
-   * Reconnect after the interrupt fails and inspect the stored cancellation.
-   * @param ticket - Interrupt ticket issued by the original client.
-   * @param options - Service connection for the simulated disconnect.
-   * @param sendInterrupt - Reject before dispatch or send and let the client lose the reply.
-   * @returns The pending run and the disconnected client with its live counter.
-   */
-  async function loseInterrupt(
-    ticket: HarnessTicket,
-    options: Options,
-    sendInterrupt: typeof fetch,
-  ) {
-    const { disconnected, interrupts } = interruptClient(options, sendInterrupt);
-
-    await expectHarnessRejection(step(ticket, disconnected), {
-      reason: "UnknownOutcome",
-    });
-
-    await reconnect();
-
-    const pending = await read();
-
-    expectHarnessState(pending, {
-      status: "stopping",
-      pending: {
-        _tag: "cancelling",
-      },
-    });
-
-    return {
-      pending,
-      disconnected,
-      interrupts,
-    };
-  }
-
   test.each(["before", "after"] as const)(
     "lose the interrupt %s dispatch and reconcile without blind repetition",
 
@@ -2446,11 +2452,16 @@ function interruptRecovery({
 
           const { ticket } = await cancelActiveAgent(host, service);
 
-          const { pending, disconnected, interrupts } = await loseInterrupt(
+          const lost = await loseInterrupt(
+            context,
             ticket,
             service.options,
             loss === "before" ? missingInterruptReply : fetch,
           );
+
+          expectInterruptLost(lost, "UnknownOutcome");
+
+          const { pending, disconnected, interrupts } = lost;
 
           if (loss === "before") {
             await expectHarnessRejection(step(pending.ticket, disconnected), {
@@ -2500,7 +2511,11 @@ function interruptRecovery({
 
           const { active, ticket } = await cancelActiveAgent(host, service);
 
-          const { pending } = await loseInterrupt(ticket, service.options, missingInterruptReply);
+          const lost = await loseInterrupt(context, ticket, service.options, missingInterruptReply);
+
+          expectInterruptLost(lost, "UnknownOutcome");
+
+          const { pending } = lost;
 
           /** Verify the pending state, then leave it unchanged or rearm the interrupt. */
           async function decide() {
@@ -2556,68 +2571,96 @@ function interruptRecovery({
     },
   );
 
-  /**
-   * Reach an agent whose prompt the provider holds.
-   * @param host - Client that started this run.
-   * @param service - Provider fixture with the connection and the request signal.
-   * @returns The last observation and the name of the attempt at the runtime.
-   */
-  async function reachWorkingAgent(
-    host: HarnessHost,
-    service: {
-      /** Connect to the isolated service. */
-      options: Options;
+  test(
+    "DBOS keeps watching a submitted prompt without its later tool until the deadline",
+    /** A worker that lacks a later tool must still interrupt the working agent at the deadline. */
+    async function watchPromptWithoutLaterTool({ signal }) {
+      await fixture(
+        /** Submit beside the tool, then let a worker without it watch until the forced expiry. */
+        async function expireOnReducedWorker(service) {
+          const digest = countedDigest(builtinDigest);
 
-      /** Resolve when the provider receives the request. */
-      waitForRequest: () => Promise<void>;
+          const host = toolHost(client(service.options), [digest.registration], "builtin-digest");
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          // Expiring before the provider holds the prompt would leave nothing to interrupt.
+          await service.waitForRequest();
+
+          const submitted = await database().runPromise(operations);
+
+          /** Expire the run while the worker waits after its first remote reply. */
+          async function expireWhileWatching() {
+            await database().runPromise(stopCondition("expiry"));
+          }
+
+          const code = await restart(
+            service.options,
+            connection(),
+            observing.ticket,
+            expireWhileWatching,
+            signal,
+          );
+
+          await reconnect();
+
+          const expired = await read(host);
+
+          expectWorkerExit(code, 0);
+
+          expectHarnessState(expired, {
+            status: "timeout",
+            spent: 1,
+            output: null,
+          });
+
+          // The worker interrupts from its own process, which the fixture cannot count.
+          expectHarnessAttempts(expired.progress.attempts, [
+            {
+              _tag: "done",
+              stageId: agent.id,
+              stopped: "timeout",
+            },
+          ]);
+
+          expectOperations(await database().runPromise(operations), submitted);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+
+          expectRecorded(digest.calls, []);
+        },
+      );
     },
-  ) {
-    const active = await until(host, "observe");
+    120000,
+  );
+}
 
-    await service.waitForRequest();
-
-    const handle = await database().runPromise(submittedAttempt(active, service.options.workspace));
-
-    return {
-      active,
-      handle,
-    };
-  }
+/** Pass an interruption on, or hold it back, while the state of the attempt is unknown. */
+function unknownStateInterrupts(context: HarnessContext) {
+  const { database, start, read, step, cancel, until } = context;
 
   /**
-   * Reach a running agent whose state the runtime cannot decide, and prove that state.
+   * Reach a running agent and give its attempt a unit that the runtime cannot decide about.
    * @param host - Client that started this run.
    * @param service - Provider fixture with the connection and the request signal.
-   * @returns The last observation and the name of the attempt at the runtime.
+   * @returns The last observation, the name of the attempt and the state that the runtime reports.
    */
-  async function reachUnknownAgent(...[host, service]: Parameters<typeof reachWorkingAgent>) {
-    const reached = await reachWorkingAgent(host, service);
+  async function reachUnknownAgent(
+    host: HarnessHost,
+    service: Parameters<typeof reachWorkingAgent>[2],
+  ) {
+    const reached = await reachWorkingAgent(context, host, service);
 
     await database().runPromise(enrollUnreportedUnit(reached.handle.target));
 
-    expectRuntimeState(
-      await database().runPromise(reconciledState(service.options, reached.handle)),
-      "unknown",
-    );
-
-    return reached;
-  }
-
-  /** Step a requested interruption and require that its cancellation was saved and handed on. */
-  async function passInterruptionOn(requested: HarnessTicket, host: HarnessHost, target: Target) {
-    const stopping = await step(requested, host);
-
-    expectHarnessState(await read(host), {
-      ticket: stopping,
-      status: "stopping",
-      pending: {
-        _tag: "draining",
-      },
-    });
-
-    expectCancelledAttempts(await database().runPromise(cancelledAttempts(target)), [
-      target.attemptId,
-    ]);
+    return {
+      ...reached,
+      observed: await database().runPromise(reconciledState(service.options, reached.handle)),
+    };
   }
 
   test(
@@ -2632,7 +2675,9 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachUnknownAgent(host, service);
+          const { active, handle, observed } = await reachUnknownAgent(host, service);
+
+          expectRuntimeState(observed, "unknown");
 
           await expectHarnessRejection(step(active.ticket, host), {
             reason: "Uncertain",
@@ -2642,21 +2687,11 @@ function interruptRecovery({
 
           const requested = await cancel(active.ticket, host);
 
-          const stopping = await step(requested, host);
+          const passed = await passInterruptionOn(context, requested, host, handle.target);
 
-          expectHarnessState(await read(host), {
-            ticket: stopping,
-            status: "stopping",
-            pending: {
-              _tag: "draining",
-            },
-          });
+          expectPassedOn(passed, [handle.target.attemptId]);
 
           expectInterruptCount(interrupts(), 1);
-
-          expectCancelledAttempts(await database().runPromise(cancelledAttempts(handle.target)), [
-            handle.target.attemptId,
-          ]);
 
           expectServiceCount(service.calls(), 1);
         },
@@ -2677,7 +2712,9 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachUnknownAgent(host, service);
+          const { active, handle, observed } = await reachUnknownAgent(host, service);
+
+          expectRuntimeState(observed, "unknown");
 
           const requested = await cancel(active.ticket, host);
 
@@ -2719,15 +2756,17 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachUnknownAgent(host, service);
+          const { active, handle, observed } = await reachUnknownAgent(host, service);
+
+          expectRuntimeState(observed, "unknown");
 
           const requested = await cancel(active.ticket, host);
 
-          const { pending, disconnected, interrupts } = await loseInterrupt(
-            requested,
-            service.options,
-            fetch,
-          );
+          const lost = await loseInterrupt(context, requested, service.options, fetch);
+
+          expectInterruptLost(lost, "UnknownOutcome");
+
+          const { pending, disconnected, interrupts } = lost;
 
           expectRuntimeState(
             await database().runPromise(reconciledState(service.options, handle)),
@@ -2794,6 +2833,7 @@ function interruptRecovery({
       headers,
     });
 
+    /** Describe a list of sessions that holds at least one. */
     const listed = S.Struct({
       /** Hold the listed sessions. */
       data: S.NonEmptyArray(
@@ -2819,6 +2859,7 @@ function interruptRecovery({
       headers: options.headers,
     });
 
+    /** Describe a history that holds at least one entry. */
     const history = S.Struct({
       /** Hold the entries, newest first. */
       data: S.NonEmptyArray(
@@ -2910,22 +2951,22 @@ function interruptRecovery({
    */
   async function reachAnsweredChild(options: Options) {
     // The limits are part of the approval, so every client and read of the run names them.
-    const bounded = {
+    const boundedOptions = {
       ...options,
       children: generousLimits,
     };
 
-    const host = client(bounded);
+    const host = client(boundedOptions);
 
     await start(plan(route), host);
 
     const active = await until(host, "observe");
 
-    const handle = await database().runPromise(submittedAttempt(active, bounded.workspace));
+    const handle = await database().runPromise(submittedAttempt(active, boundedOptions.workspace));
 
     /** Watch the child at the service itself. */
     function newestChildEntry() {
-      return newestEntryOfFirstChild(bounded, handle.session);
+      return newestEntryOfFirstChild(boundedOptions, handle.session);
     }
 
     await expect
@@ -2937,9 +2978,14 @@ function interruptRecovery({
     return {
       active,
       handle,
-      bounded,
-      childSession: await firstChildOf(bounded, handle.session),
+      boundedOptions,
+      childSession: await firstChildOf(boundedOptions, handle.session),
     };
+  }
+
+  /** No session was interrupted after the earlier interrupts. */
+  function expectNoFurtherInterrupt(observed: readonly string[], earlier: readonly string[]) {
+    expect(observed).toEqual(earlier);
   }
 
   test(
@@ -2950,13 +2996,13 @@ function interruptRecovery({
       await fixture(
         /** Show a working child with a call that started a further session. */
         async function interruptTree(service) {
-          const { active, handle, bounded, childSession } = await reachAnsweredChild(
+          const { active, handle, boundedOptions, childSession } = await reachAnsweredChild(
             service.options,
           );
 
-          const tree = shownSessions(bounded, {
+          const tree = shownTree(boundedOptions, {
             standIn: childSession,
-            lists: new Map(),
+            answerList: replacedLists(new Map()),
             working: [childSession],
           });
 
@@ -2968,7 +3014,7 @@ function interruptRecovery({
 
           const options = interceptedOptions(
             tree.options,
-            showNestedCall(childSession, "ses_invented_1"),
+            showNestedCall(childSession, inventedSession(1)),
           );
 
           const nestedHost = client(options);
@@ -2986,7 +3032,9 @@ function interruptRecovery({
 
           const requested = await cancel(active.ticket, nestedHost);
 
-          await passInterruptionOn(requested, nestedHost, handle.target);
+          const passed = await passInterruptionOn(context, requested, nestedHost, handle.target);
+
+          expectPassedOn(passed, [handle.target.attemptId]);
 
           expectInterrupted(tree.interrupted, [handle.session, childSession]);
         },
@@ -3004,18 +3052,20 @@ function interruptRecovery({
       await fixture(
         /** List the further session, so that the limits for children apply to it. */
         async function interruptTree(service) {
-          const { active, handle, bounded, childSession } = await reachAnsweredChild(
+          const { active, handle, boundedOptions, childSession } = await reachAnsweredChild(
             service.options,
           );
 
-          const grandchild = "ses_invented_1";
+          const grandchild = inventedSession(1);
 
-          const tree = shownSessions(bounded, {
+          const tree = shownTree(boundedOptions, {
             standIn: childSession,
-            lists: new Map([
-              [childSession, [listedChild(grandchild, childSession, bounded.directory)]],
-              [grandchild, []],
-            ]),
+            answerList: replacedLists(
+              new Map([
+                [childSession, [listedChild(grandchild, childSession, boundedOptions.directory)]],
+                [grandchild, []],
+              ]),
+            ),
             working: [childSession, grandchild],
           });
 
@@ -3051,13 +3101,23 @@ function interruptRecovery({
             },
           });
 
-          expectInterrupted(tree.interrupted, sentByLimits);
+          expectNoFurtherInterrupt(tree.interrupted, sentByLimits);
         },
         oneBackgroundChild(),
       );
     },
     120000,
   );
+}
+
+/** Keep or pass on an interruption while the work of the attempt cannot be read. */
+function unreadableWorkInterrupts(context: HarnessContext) {
+  const { database, start, read, step, cancel } = context;
+
+  /** The runtime gives no state for the attempt and fails as described. */
+  async function expectRuntimeRejection(observed: Promise<unknown>, expected: object) {
+    await expect(observed).rejects.toMatchObject(expected);
+  }
 
   test(
     "pass an interruption on while nobody can read the children of the agent",
@@ -3071,7 +3131,7 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachWorkingAgent(host, service);
+          const { active, handle } = await reachWorkingAgent(context, host, service);
 
           // Without the shown child the same agent is decided.
           expectRuntimeState(
@@ -3079,26 +3139,29 @@ function interruptRecovery({
             "running",
           );
 
-          const childSession = "ses_invented_1";
+          const childSession = inventedSession(1);
 
           const elsewhere = `${service.options.directory}/elsewhere`;
 
-          const tree = shownSessions(service.options, {
+          const tree = shownTree(service.options, {
             standIn: handle.session,
-            lists: new Map([
-              [handle.session, [listedChild(childSession, handle.session, elsewhere)]],
-              [childSession, []],
-            ]),
+            answerList: replacedLists(
+              new Map([
+                [handle.session, [listedChild(childSession, handle.session, elsewhere)]],
+                [childSession, []],
+              ]),
+            ),
             working: [childSession],
           });
 
           const treeHost = client(tree.options);
 
-          await expect(
+          await expectRuntimeRejection(
             database().runPromise(reconciledState(tree.options, handle)),
-          ).rejects.toMatchObject({
-            reason: "UnknownOutcome",
-          });
+            {
+              reason: "UnknownOutcome",
+            },
+          );
 
           await expectHarnessRejection(step(active.ticket, treeHost), {
             reason: "UnknownOutcome",
@@ -3108,7 +3171,9 @@ function interruptRecovery({
 
           const requested = await cancel(active.ticket, treeHost);
 
-          await passInterruptionOn(requested, treeHost, handle.target);
+          const passed = await passInterruptionOn(context, requested, treeHost, handle.target);
+
+          expectPassedOn(passed, [handle.target.attemptId]);
 
           expectInterrupted(tree.interrupted, [handle.session, childSession]);
         },
@@ -3118,11 +3183,12 @@ function interruptRecovery({
   );
 
   /**
-   * Require a refused step to leave the pending interruption as it was, then send it for real.
+   * Step a client whose reads fail, then send the same interruption through one that works.
    * @param requested - Ticket of the pending interruption.
    * @param blocked - Client whose reads fail.
    * @param options - Service connection that works.
    * @param target - Attempt that the interruption is for.
+   * @returns What the refused step left behind and what the working client did next.
    */
   async function keepPendingUntilReadable(
     requested: HarnessTicket,
@@ -3130,27 +3196,45 @@ function interruptRecovery({
     options: Options,
     target: Target,
   ) {
-    const pending = await read();
+    const before = await read();
 
-    await expectHarnessRejection(step(requested, blocked), {
-      reason: "UnknownOutcome",
-    });
+    const refused = await Promise.allSettled([step(requested, blocked)]);
 
-    expectUnchangedSnapshot(await read(), pending);
+    const after = await read();
 
-    expectHarnessState(pending, {
+    const cancelled = await database().runPromise(cancelledAttempts(target));
+
+    const { host, interrupts } = countingClient(options);
+
+    const passed = await passInterruptionOn(context, requested, host, target);
+
+    return {
+      before,
+      refused,
+      after,
+      cancelled,
+      passed,
+      interrupts: interrupts(),
+    };
+  }
+
+  /** The refused step failed as described, kept the interruption pending and saved as much. */
+  function expectStillPending(
+    observed: Awaited<ReturnType<typeof keepPendingUntilReadable>>,
+    reason: string,
+    cancelled: readonly string[],
+  ) {
+    expectStepEnds(observed.refused, [failedFor(reason)]);
+
+    expectUnchangedSnapshot(observed.after, observed.before);
+
+    expectHarnessState(observed.before, {
       pending: {
         _tag: "interrupt",
       },
     });
 
-    expectCancelledAttempts(await database().runPromise(cancelledAttempts(target)), []);
-
-    const { host, interrupts } = countingClient(options);
-
-    await passInterruptionOn(requested, host, target);
-
-    expectInterruptCount(interrupts(), 1);
+    expectCancelledAttempts(observed.cancelled, cancelled);
   }
 
   /** Fail a request before it reaches the service. */
@@ -3170,13 +3254,24 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachWorkingAgent(host, service);
+          const { active, handle } = await reachWorkingAgent(context, host, service);
 
           const requested = await cancel(active.ticket, host);
 
           const unreachable = client(interceptedOptions(service.options, refuseConnection));
 
-          await keepPendingUntilReadable(requested, unreachable, service.options, handle.target);
+          const kept = await keepPendingUntilReadable(
+            requested,
+            unreachable,
+            service.options,
+            handle.target,
+          );
+
+          expectStillPending(kept, "UnknownOutcome", []);
+
+          expectPassedOn(kept.passed, [handle.target.attemptId]);
+
+          expectInterruptCount(kept.interrupts, 1);
         },
       );
     },
@@ -3193,11 +3288,7 @@ function interruptRecovery({
 
     /** Answer the list with a page that holds no list and lose the session from then on. */
     async function loseReads(request: Request, send: () => Promise<Response>) {
-      const { pathname } = new URL(request.url);
-
-      const listsSessions = request.method === "GET" && pathname === "/api/session";
-
-      if (listsSessions) {
+      if (listsSessions(request)) {
         listed = true;
 
         return Response.json({
@@ -3254,7 +3345,7 @@ function interruptRecovery({
 
           await start(plan(route), host);
 
-          const { active, handle } = await reachWorkingAgent(host, service);
+          const { active, handle } = await reachWorkingAgent(context, host, service);
 
           const requested = await cancel(active.ticket, host);
 
@@ -3262,7 +3353,18 @@ function interruptRecovery({
 
           const blocked = client(interceptedOptions(service.options, loseReads));
 
-          await keepPendingUntilReadable(requested, blocked, service.options, handle.target);
+          const kept = await keepPendingUntilReadable(
+            requested,
+            blocked,
+            service.options,
+            handle.target,
+          );
+
+          expectStillPending(kept, "UnknownOutcome", []);
+
+          expectPassedOn(kept.passed, [handle.target.attemptId]);
+
+          expectInterruptCount(kept.interrupts, 1);
 
           expectRefusedReads(refused());
 
@@ -3272,7 +3374,10 @@ function interruptRecovery({
     },
     120000,
   );
+}
 
+/** Decide what a step does with an interruption from scripted answers of a runtime. */
+function scriptedInterrupts({ start, read, step, cancel, until }: HarnessContext) {
   /** Answer one read of the session as the harness receives it. */
   type ReadAnswer = Effect.Effect<
     /** Report what the runtime saw. */
@@ -3417,34 +3522,25 @@ function interruptRecovery({
     status: "fulfilled",
   };
 
-  /** Describe a step that gives its caller a failure with this reason. */
-  function failedFor(reason: string) {
-    return {
-      status: "rejected",
-      reason: {
-        reason,
-      },
-    };
+  /** The scripted services received these requests in this order. */
+  function expectRequests(observed: readonly string[], expected: readonly string[]) {
+    expect(observed).toEqual(expected);
   }
 
-  /** The step ends for its caller as described. */
-  function expectStepEnd(observed: unknown, expected: object) {
-    expect(observed).toMatchObject(expected);
-  }
-
-  /** Request a cancellation, step once through these answers and list the requests of the step. */
-  async function stepCancellation(run: ControlledRun, answers: ScriptedAnswers, ended: object) {
+  /** Request a cancellation, step once through these answers and observe that step. */
+  async function stepCancellation(run: ControlledRun, answers: ScriptedAnswers) {
     const requested = await cancel(run.ticket, run.host);
 
     const scripted = scriptingReads(run.registration, answers);
 
-    const [outcome] = await Promise.allSettled([
+    const outcomes = await Promise.allSettled([
       step(requested, controlledOnly(scripted.registration)),
     ]);
 
-    expectStepEnd(outcome, ended);
-
-    return scripted.requests;
+    return {
+      outcomes,
+      requests: scripted.requests,
+    };
   }
 
   /** Describe one answer to a new interruption and what the step does with it. */
@@ -3543,6 +3639,19 @@ function interruptRecovery({
       pending: "interrupt",
     },
     {
+      title: "give the caller an unavailable read without looking the session up",
+      answers: {
+        read: Effect.fail(
+          new RuntimeFailure({
+            reason: "Unavailable",
+          }),
+        ),
+      },
+      ended: failedFor("Unavailable"),
+      requests: ["read"],
+      pending: "interrupt",
+    },
+    {
       title: "pass the interruption on when the read answers unknown",
       answers: {
         read: Effect.succeed({
@@ -3573,9 +3682,11 @@ function interruptRecovery({
     async function interruptAfterScriptedRead({ answers, ended, requests, pending }) {
       const run = await watchControlledPrompt();
 
-      const observed = await stepCancellation(run, answers, ended);
+      const observed = await stepCancellation(run, answers);
 
-      expectStoredValue(observed, requests);
+      expectStepEnds(observed.outcomes, [ended]);
+
+      expectRequests(observed.requests, requests);
 
       expectHarnessState(await read(run.host), {
         pending: {
@@ -3586,9 +3697,9 @@ function interruptRecovery({
     60000,
   );
 
-  /** Leave the submitted prompt under observation. */
-  function leaveWatched(_run: ControlledRun) {
-    return Promise.resolve();
+  /** Leave the submitted prompt under observation, without any further step. */
+  function leaveWatched(): Promise<readonly PromiseSettledResult<HarnessTicket>[]> {
+    return Promise.resolve([]);
   }
 
   /** Lose the reply to a cancellation, which leaves it under way. */
@@ -3598,7 +3709,9 @@ function interruptRecovery({
       cancel: lostReply,
     };
 
-    await stepCancellation(run, answers, failedFor("UnknownOutcome"));
+    const { outcomes } = await stepCancellation(run, answers);
+
+    return outcomes;
   }
 
   /** Hand a cancellation on to a working agent, which leaves the run draining. */
@@ -3607,33 +3720,40 @@ function interruptRecovery({
       read: running,
     };
 
-    await stepCancellation(run, answers, passedOn);
+    const { outcomes } = await stepCancellation(run, answers);
+
+    return outcomes;
   }
 
   test.each([
     {
       title: "keep the read failure while a submitted prompt is watched",
       reach: leaveWatched,
+      ends: [],
       pending: "observe",
     },
     {
       title: "keep the read failure while a cancellation is under way",
       reach: loseCancellationReply,
+      ends: [failedFor("UnknownOutcome")],
       pending: "cancelling",
     },
     {
       title: "keep the read failure while a cancelled run drains",
       reach: drainCancellation,
+      ends: [passedOn],
       pending: "draining",
     },
   ])(
     "$title",
 
     /** Without a pending interruption a lost read leads to no lookup and no cancellation. */
-    async function keepReadFailure({ reach, pending }) {
+    async function keepReadFailure({ reach, ends, pending }) {
       const run = await watchControlledPrompt();
 
-      await reach(run);
+      const reached = await reach(run);
+
+      expectStepEnds(reached, ends);
 
       const before = await read(run.host);
 
@@ -3651,7 +3771,7 @@ function interruptRecovery({
         reason: "UnknownOutcome",
       });
 
-      expectStoredValue(scripted.requests, ["read"]);
+      expectRequests(scripted.requests, ["read"]);
 
       expectUnchangedSnapshot(await read(run.host), before);
     },
@@ -3659,70 +3779,37 @@ function interruptRecovery({
   );
 
   test(
-    "DBOS keeps watching a submitted prompt without its later tool until the deadline",
-    /** A worker that lacks a later tool must still interrupt the working agent at the deadline. */
-    async function watchPromptWithoutLaterTool({ signal }) {
-      await fixture(
-        /** Submit beside the tool, then let a worker without it watch until the forced expiry. */
-        async function expireOnReducedWorker(service) {
-          const digest = countedDigest(builtinDigest);
+    "send no second cancellation when the read of a draining run answers unknown",
 
-          const host = toolHost(client(service.options), [digest.registration], "builtin-digest");
+    /** The control is the row which passes a new interruption on after the same answer. */
+    async function keepDraining() {
+      const run = await watchControlledPrompt();
 
-          await start(digestRoute(), host);
+      const drained = await drainCancellation(run);
 
-          const observing = await until(host, "observe");
+      expectStepEnds(drained, [passedOn]);
 
-          // Expiring before the provider holds the prompt would leave nothing to interrupt.
-          await service.waitForRequest();
+      const before = await read(run.host);
 
-          const submitted = await database().runPromise(operations);
+      const scripted = scriptingReads(run.registration, {
+        read: Effect.succeed({
+          state: "unknown",
+        }),
+      });
 
-          /** Expire the run while the worker waits after its first remote reply. */
-          async function expireWhileWatching() {
-            await database().runPromise(stopCondition("expiry"));
-          }
+      await expectHarnessRejection(step(before.ticket, controlledOnly(scripted.registration)), {
+        reason: "Uncertain",
+      });
 
-          const code = await restart(
-            service.options,
-            connection(),
-            observing.ticket,
-            expireWhileWatching,
-            signal,
-          );
+      expectRequests(scripted.requests, ["read"]);
 
-          await reconnect();
-
-          const expired = await read(host);
-
-          expectWorkerExit(code, 0);
-
-          expectHarnessState(expired, {
-            status: "timeout",
-            spent: 1,
-            output: null,
-          });
-
-          // The worker interrupts from its own process, which the fixture cannot count.
-          expectHarnessAttempts(expired.progress.attempts, [
-            {
-              _tag: "done",
-              stageId: agent.id,
-              stopped: "timeout",
-            },
-          ]);
-
-          expectOperations(await database().runPromise(operations), submitted);
-
-          expectServiceCount(service.calls(), 1);
-
-          expectServiceCount(service.prompts(), 1);
-
-          expectRecorded(digest.calls, []);
+      expectHarnessState(await read(run.host), {
+        pending: {
+          _tag: "draining",
         },
-      );
+      });
     },
-    120000,
+    60000,
   );
 }
 
@@ -4149,6 +4236,12 @@ function composeHarnessStages(fixture: DatabaseFixture) {
   withdrawnAdmission(context);
 
   interruptRecovery(context);
+
+  unknownStateInterrupts(context);
+
+  unreadableWorkInterrupts(context);
+
+  scriptedInterrupts(context);
 
   lateResults(context);
 

@@ -1,6 +1,7 @@
-import { Effect, Schema as S } from "effect";
+import { Deferred, Effect, Fiber, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
+import { waitForQuery } from "../local-api-fixture.ts";
 import { migrate } from "../state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
@@ -106,6 +107,14 @@ const commandUnit = {
   key: "msg_2/call_2",
   kind: "command",
   needs: "check",
+};
+
+const siblingUnit = {
+  operationId: "OP-two",
+  attemptId: "ATTEMPT-b",
+  key: "msg_2/call_3",
+  kind: "child",
+  needs: "outcome",
 };
 
 /** The saved work of the first attempt after it enrolled only the child. */
@@ -663,7 +672,7 @@ postgresSuite(
             return Effect.all([
               store.enroll(target, child, 4),
               store.enroll(secondTarget, sibling, 4),
-              store.cancel(target),
+              store.cancel(target, letsAdvance),
               store.record(target, succeededReport),
               store.enroll(target, command, 4),
             ]);
@@ -694,8 +703,13 @@ postgresSuite(
       60000,
     );
 
+    /** Judge a saved record as a caller does that trusts every report about its units. */
+    function letsAdvance(saved: SavedWork) {
+      return decideWork(saved.record).decision === "advance";
+    }
+
     /** Enroll the turn and its child, and save the end of the turn only. */
-    function saveTurnEnd(store: WorkStore) {
+    function enrollAndEndTurn(store: WorkStore) {
       return Effect.all([
         store.enroll(target, turn, 4),
         store.enroll(target, child, 4),
@@ -712,7 +726,7 @@ postgresSuite(
         await withStore(
           /** Save the end of every unit of the attempt. */
           function saveEveryEnd(store) {
-            return Effect.andThen(saveTurnEnd(store), store.record(target, succeededReport));
+            return Effect.andThen(enrollAndEndTurn(store), store.record(target, succeededReport));
           },
         );
 
@@ -721,7 +735,7 @@ postgresSuite(
         const answer = await withStore(
           /** Cancel the finished attempt through a new store. */
           function cancelFinished(store) {
-            return store.cancel(target);
+            return store.cancel(target, letsAdvance);
           },
         );
 
@@ -766,9 +780,9 @@ postgresSuite(
               return store.record(target, report);
             }
 
-            return saveTurnEnd(store).pipe(
+            return enrollAndEndTurn(store).pipe(
               Effect.andThen(Effect.forEach(reports, saveReport)),
-              Effect.andThen(store.cancel(target)),
+              Effect.andThen(store.cancel(target, letsAdvance)),
             );
           },
         );
@@ -800,9 +814,9 @@ postgresSuite(
           function cancelAroundEnd(store) {
             return Effect.all([
               store.enroll(target, child, 4),
-              store.cancel(target),
+              store.cancel(target, letsAdvance),
               store.record(target, succeededReport),
-              store.cancel(target),
+              store.cancel(target, letsAdvance),
             ]);
           },
         );
@@ -834,8 +848,8 @@ postgresSuite(
           function cancelBoth(store) {
             return Effect.all([
               answerOf(store.enroll(target, child, 4)),
-              answerOf(store.cancel(secondTarget)),
-              answerOf(store.cancel(target)),
+              answerOf(store.cancel(secondTarget, letsAdvance)),
+              answerOf(store.cancel(target, letsAdvance)),
             ]);
           },
         );
@@ -845,12 +859,190 @@ postgresSuite(
       60000,
     );
 
+    /** Give a fixed verdict and keep what the store showed to its caller. */
+    function judgeAs(ended: boolean, shown: SavedWork[]) {
+      /** Keep the saved record and answer as told. */
+      return function judge(saved: SavedWork) {
+        shown.push(saved);
+
+        return ended;
+      };
+    }
+
+    test(
+      "cancel or keep an attempt as the judgement of the caller says",
+      /** The saved ends alone decide nothing, and the caller sees one attempt at a time. */
+      async function followTheJudgement() {
+        await prepare();
+
+        const finishedShown: SavedWork[] = [];
+
+        const openShown: SavedWork[] = [];
+
+        const answers = await withStore(
+          /** Judge the finished attempt as unfinished and the open one as finished. */
+          function cancelAgainstSavedEnds(store) {
+            return Effect.all([
+              enrollAndEndTurn(store),
+              store.record(target, succeededReport),
+              store.enroll(secondTarget, sibling, 4),
+              store.cancel(target, judgeAs(false, finishedShown)),
+              store.cancel(secondTarget, judgeAs(true, openShown)),
+            ]);
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            cancellations: answers.slice(3),
+            finished: entryOf(saved, target)?.record.cancelled,
+            open: entryOf(saved, secondTarget)?.record.cancelled,
+            finishedShown,
+            openShown,
+          },
+          {
+            cancellations: ["cancelled", "ended"],
+            finished: true,
+            open: false,
+            finishedShown: [
+              {
+                attemptId: "ATTEMPT-a",
+                record: {
+                  units: [turnUnit, childUnit],
+                  observations: [succeededTurnReport, succeededReport],
+                  cancelled: false,
+                },
+                native: new Map<string, object>([
+                  [
+                    "turn-1",
+                    {
+                      session: "ses_parent",
+                    },
+                  ],
+                  [
+                    "msg_2/call_1",
+                    {
+                      session: "ses_a",
+                    },
+                  ],
+                ]),
+              },
+            ],
+            openShown: [
+              {
+                attemptId: "ATTEMPT-b",
+                record: {
+                  units: [siblingUnit],
+                  observations: [],
+                  cancelled: false,
+                },
+                native: new Map<string, object>([
+                  [
+                    "msg_2/call_3",
+                    {
+                      session: "ses_b",
+                    },
+                  ],
+                ]),
+              },
+            ],
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Take the lock of the first attempt as a write of the store does. */
+    function lockAttempt(sql: SqlClient.SqlClient) {
+      const key = JSON.stringify([
+        "tessera_work",
+        target.projectId,
+        target.runId,
+        target.executionId,
+        target.attemptId,
+      ]);
+
+      return sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+    }
+
+    /** Save the end of the child once another write waits for the lock of the attempt. */
+    function saveChildEndUnderLock(sql: SqlClient.SqlClient, held: Deferred.Deferred<void>) {
+      const write = Effect.gen(
+        /** Hold the lock until the competitor is blocked, then save with plain SQL. */
+        function* writeBehindLock() {
+          yield* lockAttempt(sql);
+
+          yield* Deferred.succeed(held, undefined);
+
+          // The wait is bounded, and its failure ends the transaction.
+          yield* waitForQuery("blocked").pipe(Effect.provideService(SqlClient.SqlClient, sql));
+
+          const report = JSON.stringify(succeededReport);
+
+          yield* sql`update tessera_work set report=${report}::jsonb where key=${child.key}`;
+        },
+      );
+
+      // A writer that fails before it holds the lock must not leave the competitor waiting.
+      return sql.withTransaction(write).pipe(Effect.ensuring(Deferred.succeed(held, undefined)));
+    }
+
+    test(
+      "judge the end of an attempt under its lock",
+      /** The last end is saved while the cancellation waits, so the cancellation is too late. */
+      async function judgeUnderLock() {
+        await prepare();
+
+        await withStore(enrollAndEndTurn);
+
+        const answer = await withStore(
+          /** Cancel while another connection holds the lock of the attempt. */
+          function cancelBehindWriter(store, sql) {
+            return Effect.gen(
+              /** Start the cancellation only after the writer holds the lock. */
+              function* raceLastEnd() {
+                const held = yield* Deferred.make<void>();
+
+                const writer = yield* saveChildEndUnderLock(sql, held).pipe(Effect.forkChild);
+
+                yield* Deferred.await(held);
+
+                const cancellation = yield* answerOf(store.cancel(target, letsAdvance));
+
+                yield* Fiber.join(writer);
+
+                return cancellation;
+              },
+            );
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            answer,
+            marked: entryOf(saved, target)?.record.cancelled,
+            ends: entryOf(saved, target)?.record.observations,
+          },
+          {
+            answer: "ended",
+            marked: false,
+            ends: [succeededTurnReport, succeededReport],
+          },
+        );
+      },
+      60000,
+    );
+
     /** Make one write of each kind and collect the answers. */
     function writeEachKind(store: WorkStore) {
       return Effect.all({
         enroll: answerOf(store.enroll(target, command, 4)),
         record: answerOf(store.record(target, succeededReport)),
-        cancel: answerOf(store.cancel(target)),
+        cancel: answerOf(store.cancel(target, letsAdvance)),
       });
     }
 

@@ -232,7 +232,7 @@ const readState = Effect.fn(function* (handle: SessionHandle, work: Assigned) {
 });
 
 /** Only a newly requested interrupt can send a cancellation to the runtime. */
-const interruptRunning = Effect.fn(function* (handle: SessionHandle, work: Assigned, save: Save) {
+const passInterrupt = Effect.fn(function* (handle: SessionHandle, work: Assigned, save: Save) {
   // Retrying an unacknowledged cancellation could interrupt a replacement operation.
   if (work._tag === "cancelling") {
     return yield* uncertain;
@@ -258,7 +258,7 @@ const settleUnknown = Effect.fn(function* (handle: SessionHandle, work: Assigned
     return yield* uncertain;
   }
 
-  return yield* interruptRunning(handle, work, save);
+  return yield* passInterrupt(handle, work, save);
 });
 
 /**
@@ -289,7 +289,7 @@ const settle = Effect.fn(function* (
   }
 
   if (result.state === "running") {
-    return yield* interruptRunning(handle, work, save);
+    return yield* passInterrupt(handle, work, save);
   }
 
   const observation = result.state === "completed" ? result.reference : null;

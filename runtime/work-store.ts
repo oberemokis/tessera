@@ -5,13 +5,7 @@ import type { SqlError } from "effect/sql/SqlError";
 import type { ExecutionKey } from "./adapters.ts";
 import { ensureCommitted, uncertain, unknownOperationOutcome } from "./operations.ts";
 import { type RuntimeFailure, Target } from "./runtime.ts";
-import {
-  decideWork,
-  mergeObservation,
-  WorkObservation,
-  type WorkRecord,
-  WorkUnit,
-} from "./work.ts";
+import { mergeObservation, WorkObservation, type WorkRecord, WorkUnit } from "./work.ts";
 
 /** Name the work at its host, so that a restarted Tessera finds the same work again. */
 export type NativeIdentity = Readonly<Record<string, string>>;
@@ -73,13 +67,20 @@ export type WorkStore = {
   >;
 
   /**
-   * Record that the attempt is to be cancelled. This is never undone. Nothing is written once every
-   * end of the attempt is saved, so that it keeps its result. An attempt without a unit fails.
+   * Record that the attempt is to be cancelled. This is never undone. The caller judges with
+   * `hasEnded` whether the attempt has ended already. The judgement runs under the lock of the
+   * attempt and sees everything that is saved about it at that moment, in the form of `read`. The
+   * write follows under the same lock, so no other client can save an end between the two. An
+   * attempt that is cancelled already is not judged again. An attempt without a unit fails, unless
+   * the judgement says that it has ended.
    */
-  readonly cancel: (target: Target) => Effect.Effect<
+  readonly cancel: (
+    target: Target,
+    hasEnded: (saved: SavedWork) => boolean,
+  ) => Effect.Effect<
     /** The cancellation is saved, by this call or by an earlier one. */
     | "cancelled"
-    /** The request came too late, because every end was saved without a cancellation. */
+    /** The request came too late by the judgement of the caller, so nothing was written. */
     | "ended",
     RuntimeFailure
   >;
@@ -363,8 +364,11 @@ function recordOf(units: readonly SavedUnit[]): WorkRecord {
   };
 }
 
+/** The ID of one attempt beside its units, which are in the order of their enrollment. */
+type AttemptUnits = readonly [attemptId: Target["attemptId"], units: readonly SavedUnit[]];
+
 /** Describe everything that is saved about one attempt. */
-function describeAttempt([attemptId, units]: [Target["attemptId"], SavedUnit[]]): SavedWork {
+function describeAttempt([attemptId, units]: AttemptUnits): SavedWork {
   return {
     attemptId,
     record: recordOf(units),
@@ -526,19 +530,22 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
     return "recorded" as const;
   });
 
-  /** Mark the units of an attempt, unless it is cancelled already or every end is saved. */
-  const cancelLocked = Effect.fn(function* (target: Target) {
+  /** Mark the units of an attempt, unless it is cancelled already or the caller sees its end. */
+  const cancelLocked = Effect.fn(function* (
+    target: Target,
+    hasEnded: (saved: SavedWork) => boolean,
+  ) {
     const units = yield* load(statements.ofAttempt(target));
 
-    const saved = recordOf(units);
+    const saved = describeAttempt([target.attemptId, units]);
 
-    // Asked first, because a cancelled attempt can advance too once all of its ends are saved.
-    if (saved.cancelled) {
+    // Asked first, because a cancelled attempt can have ended too once all of its ends are saved.
+    if (saved.record.cancelled) {
       return "cancelled" as const;
     }
 
     // The caller can have read the work before another client saved its last end.
-    if (decideWork(saved).decision === "advance") {
+    if (hasEnded(saved)) {
       return "ended" as const;
     }
 
@@ -557,9 +564,12 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
     return commitWrite(target, recordLocked(target, observation));
   }
 
-  /** Commit the cancellation of an attempt. It fails without a unit that could carry the mark. */
-  function cancel(target: Target) {
-    return commitWrite(target, cancelLocked(target));
+  /**
+   * Commit the cancellation of an attempt, unless every end is saved. It fails without a unit that
+   * could carry the mark.
+   */
+  function cancel(target: Target, hasEnded: (saved: SavedWork) => boolean) {
+    return commitWrite(target, cancelLocked(target, hasEnded));
   }
 
   /** Read with one statement and no transaction, so that a caller can read inside its own. */

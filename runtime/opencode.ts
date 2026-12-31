@@ -43,6 +43,7 @@ import { bindUsageReport, sessionUsage, UsageReport } from "./opencode-usage.ts"
 import {
   hasSavedEnd,
   observeWork,
+  provesEnd,
   requireUncancelled,
   turnUnit,
   workLimit,
@@ -1861,9 +1862,11 @@ function adapter(
    * An attempt of an older version may not have a turn to carry the cancellation yet.
    */
   const saveCancellation = Effect.fn(function* (work: Work) {
+    const { target } = work;
+
     yield* enrollTurn(work, "requestCancellation");
 
-    return yield* withholdFailure(store.cancel(work.target), work.target, "requestCancellation");
+    return yield* withholdFailure(store.cancel(target, provesEnd), target, "requestCancellation");
   });
 
   /** Save the cancellation of unfinished work and tell whether the attempt carries it now. */
@@ -1905,7 +1908,10 @@ function adapter(
     return failure.reason === "Denied" ? Effect.fail(failure) : Effect.void;
   }
 
-  /** Cancel work whose children reached a limit. This needs the same right as a cancellation. */
+  /**
+   * Cancel work whose children reached a limit, unless every end is saved, and stop it. This needs
+   * the same right as a cancellation.
+   */
   const stopAtLimit = Effect.fn(function* (work: Work) {
     yield* confirm(work.target, "requestCancellation");
 
@@ -1986,8 +1992,8 @@ function adapter(
 
     const answer = yield* requestStop(work);
 
-    // Every end was saved before this request, by this client or by another one since the read
-    // above. The attempt keeps its result, so no cancellation may be confirmed.
+    // Every end was saved before this request, by this client or by another one. The attempt keeps
+    // its result, so no cancellation may be confirmed.
     if (!isCancelled) {
       return yield* uncertain;
     }

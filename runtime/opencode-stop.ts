@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import type { Answer } from "./opencode-children.ts";
 import type { PlacedBelow } from "./opencode-placement.ts";
 import type { RunningJob, WorkReader } from "./opencode-work.ts";
 import { uncertain } from "./operations.ts";
@@ -51,13 +52,6 @@ type Progress = {
   /** Hold the IDs of the sessions whose interrupt lost its answer. A job can have the same ID. */
   readonly lostInterrupts: ReadonlySet<string>;
 };
-
-/** The answer to a request, or the fact that none arrived. */
-type Answer<Value> =
-  /** OpenCode answered with this value. */
-  | Value
-  /** The request failed, but it may have had its effect all the same. */
-  | "lost";
 
 /** What became of one request to stop something. */
 type Reply = Answer<
@@ -352,8 +346,9 @@ function endAtDeadline() {
  * the stop. So does a session below that cannot be placed: it gets no request, while all placed
  * ones still get theirs.
  *
- * All passes share one deadline. Each pass places the sessions before it sends a request, so a
- * deadline that expires during the first walk has sent nothing that stops work.
+ * All passes share one deadline. Each pass places the sessions before it sends a request, and that
+ * walk has a shorter time of its own. A walk that runs out of time leaves the places incomplete, so
+ * the placed sessions still get their requests, but the call cannot confirm the stop.
  * @param stopper Reads what still runs and sends the requests.
  * @param session The session that Tessera prompted.
  * @returns The confirmation that a request was accepted and nothing is active any more. It does

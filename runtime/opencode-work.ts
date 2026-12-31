@@ -11,7 +11,7 @@ import {
   type WorkResult,
 } from "./work-history.ts";
 import type { NewWork, SavedWork, WorkStore } from "./work-store.ts";
-import { decideWork, type WorkDecision, type WorkObservation } from "./work.ts";
+import { decideWork, type WorkDecision, type WorkObservation, type WorkUnit } from "./work.ts";
 
 /** Bound the background work that one attempt may account for. */
 export const workLimit = 32;
@@ -349,11 +349,11 @@ function isResultOf(result: WorkResult, work: StartedWork) {
 /** Find the result that proves the end of a command. A cancelled one does not. */
 function findCompletedResult(snapshot: WorkSnapshot, work: OwnedWork) {
   /** Tell whether a result says that this command ended by itself. */
-  function provesEnd(result: WorkResult) {
+  function isCompletion(result: WorkResult) {
     return isResultOf(result, work) && result.state === "completed";
   }
 
-  return historyOf(snapshot, work.session)?.results.find(provesEnd);
+  return historyOf(snapshot, work.session)?.results.find(isCompletion);
 }
 
 /** Report a command that the service forgot from the history of its session. */
@@ -890,7 +890,7 @@ const readHistory = Effect.fn(function* (reader: WorkReader, session: string) {
   return yield* proveHistory(reader, session, messages);
 });
 
-/** The history of a session that nobody has prompted yet. */
+/** The history of a session without any entry. */
 const emptyHistory: WorkHistory = {
   ids: [],
   rounds: [],
@@ -1048,14 +1048,68 @@ const readSavedEnds = Effect.fn(function* (store: WorkStore, target: Target) {
   return exitedKeys(saved?.record.observations ?? []);
 });
 
+/** Tell whether a saved unit is a command. Every other unit stands for a session. */
+function isCommandUnit({ kind }: WorkUnit) {
+  return kind === "command";
+}
+
+/** Tell whether a saved unit stands for the prompted session or for one of its children. */
+function isSessionUnit(unit: WorkUnit) {
+  return !isCommandUnit(unit);
+}
+
+/** Return the key of a saved unit. */
+function unitKey({ key }: WorkUnit) {
+  return key;
+}
+
+/** Collect the keys of the saved commands that a session without a start began. */
+function strayCommandKeys({ record, native }: SavedWork): ReadonlySet<string> {
+  /** Name the session that a unit stands for, or the one that started the command. */
+  function sessionOf({ key }: WorkUnit) {
+    return native.get(key)?.session;
+  }
+
+  const ownSessions = new Set(record.units.filter(isSessionUnit).map(sessionOf));
+
+  /** Tell whether neither the prompted session nor one of its children started a command. */
+  function isStrayCommand(unit: WorkUnit) {
+    return isCommandUnit(unit) && !ownSessions.has(sessionOf(unit));
+  }
+
+  return new Set(record.units.filter(isStrayCommand).map(unitKey));
+}
+
 /**
- * Tell whether the saved record alone proves the end of an attempt. This reads nothing from
- * OpenCode, and an attempt without a saved unit has no proven end.
+ * Tell whether the saved record alone proves the end of an attempt. The command of a session
+ * without a start is left out together with the reports about it. Another client can begin such a
+ * command after the end, and it must not turn a finished attempt into a cancelled one. It still
+ * holds back the next step. An attempt without a unit has no proven end.
  */
+export function provesEnd(saved: SavedWork): boolean {
+  const strayKeys = strayCommandKeys(saved);
+
+  /** Tell whether a unit or a report is about work that the attempt itself started. */
+  function isOwn({ key }: Pick<WorkUnit, /** The name of the work at its host. */ "key">) {
+    return !strayKeys.has(key);
+  }
+
+  const { units, observations, cancelled } = saved.record;
+
+  const { decision } = decideWork({
+    units: units.filter(isOwn),
+    observations: observations.filter(isOwn),
+    cancelled,
+  });
+
+  return decision === "advance";
+}
+
+/** Tell whether the saved record proves the end of an attempt. This reads nothing from OpenCode. */
 export const hasSavedEnd = Effect.fn(function* (store: WorkStore, target: Target) {
   const saved = yield* readAttempt(store, target);
 
-  return saved !== undefined && decideWork(saved.record).decision === "advance";
+  return saved !== undefined && provesEnd(saved);
 });
 
 /** Fail with an unknown outcome once the cancellation of an attempt is saved. */
@@ -1152,9 +1206,9 @@ function unconfirmedSession(work: ObservedWork) {
   return hasConfirmedRest(work) ? undefined : work.session;
 }
 
-/** Tell whether a session was prompted and its last call has no proven end. */
+/** Tell whether the last call of a session has no proven end. One without any entry has no call. */
 function lacksEnd(history: WorkHistory) {
-  // Nobody has prompted a session without entries, so it has nothing that could end.
+  // A session without any history entry has begun nothing yet, so nothing in it could end.
   return history.ids.length > 0 && endsPending(history);
 }
 

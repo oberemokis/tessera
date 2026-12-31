@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
+import { placeBelow, type ReadSessionPage, type UncheckedPage } from "./opencode-placement.ts";
 import { stopWork, type WorkStopper } from "./opencode-stop.ts";
 import type { RunningJob } from "./opencode-work.ts";
 import { RuntimeFailure } from "./runtime.ts";
@@ -175,7 +176,7 @@ function controlledService({
   }
 
   /** List the sessions below a session. */
-  function listDescendants(session: string) {
+  function listPlaces(session: string) {
     return accept(`descendants ${session}`, currentPlaces);
   }
 
@@ -207,7 +208,7 @@ function controlledService({
 
   const stopper: WorkStopper = {
     jobs: listJobs,
-    placed: listDescendants,
+    placed: listPlaces,
     active: accept("active", currentActive),
     cancelJob,
     interrupt,
@@ -1316,21 +1317,17 @@ it.effect(
   ),
 );
 
-/** Stop the work of a service whose list of descendants takes the given milliseconds. */
-function stopSlowly(script: Script, delay: number) {
+/** Stop the work of a scripted service with another way to place the sessions below. */
+function stopWithPlaced(
+  service: ReturnType<typeof controlledService>,
+  placed: WorkStopper["placed"],
+) {
   return Effect.gen(
     /** Let more time pass than any deadline of the call. */
     function* stopAndWait() {
-      const service = controlledService(script);
-
-      /** Answer the list of descendants only after the delay. */
-      function listLate(session: string) {
-        return Effect.delay(service.stopper.placed(session), delay);
-      }
-
       const stopper: WorkStopper = {
         ...service.stopper,
-        placed: listLate,
+        placed,
       };
 
       const fiber = yield* Effect.forkChild(answerOf(stopWork(stopper, "ses_parent")));
@@ -1344,6 +1341,108 @@ function stopSlowly(script: Script, delay: number) {
     },
   );
 }
+
+/** Stop the work of a service whose list of descendants takes the given milliseconds. */
+function stopSlowly(script: Script, delay: number) {
+  const service = controlledService(script);
+
+  /** Answer the list of descendants only after the delay. */
+  function listLate(session: string) {
+    return Effect.delay(service.stopper.placed(session), delay);
+  }
+
+  return stopWithPlaced(service, listLate);
+}
+
+/** Write one page of the present list of the parent, which names one child on each page. */
+function parentPage(cursor: string | undefined): UncheckedPage {
+  const isFirst = cursor === undefined;
+
+  return {
+    entries: [
+      {
+        id: isFirst ? "ses_a" : "ses_b",
+        parentID: "ses_parent",
+      },
+    ],
+    next: isFirst ? "1" : undefined,
+  };
+}
+
+/** Stop the work with the real search for sessions, whose pages take the given milliseconds. */
+function stopThroughPages(script: Script, pageTime: number) {
+  const service = controlledService(script);
+
+  /** Name two children in the present list of the parent and nothing in any other list. */
+  const readPage: ReadSessionPage = function readSlowPage({ parentID, archived }, cursor) {
+    const isPresentParent = parentID === "ses_parent" && archived === undefined;
+
+    const page: UncheckedPage = isPresentParent
+      ? parentPage(cursor)
+      : {
+          entries: [],
+          next: undefined,
+        };
+
+    return Effect.delay(Effect.succeed(page), pageTime);
+  };
+
+  /** Place the sessions page by page, as the product does. */
+  function placeThroughPages(session: string) {
+    return placeBelow(session, readPage);
+  }
+
+  return stopWithPlaced(service, placeThroughPages);
+}
+
+it.effect(
+  "interrupt every placed session when a whole walk would outlast the deadline",
+  Effect.fn(
+    /** Seven pages of 20 seconds outlast the call. The control has pages without delay. */
+    function* stopBeforeDeadline() {
+      const working: Script = {
+        jobs: [],
+        active: ["ses_parent", "ses_a", "ses_b"],
+        changes: [silenceAfterParent],
+      };
+
+      const slow = yield* stopThroughPages(working, 20_000);
+
+      const fast = yield* stopThroughPages(working, 0);
+
+      const firstPass = [
+        "jobs ses_parent",
+        "active",
+        "interrupt ses_b",
+        "interrupt ses_a",
+        "interrupt ses_parent",
+      ];
+
+      expectStop(
+        {
+          slow,
+          fast,
+        },
+        {
+          slow: {
+            answer: "UnknownOutcome",
+            calls: [
+              ...firstPass,
+              "jobs ses_parent",
+              "active",
+              "interrupt ses_parent",
+              "jobs ses_parent",
+            ],
+          },
+          fast: {
+            answer: "requested",
+            calls: [...firstPass, "jobs ses_parent", "active"],
+          },
+        },
+      );
+    },
+  ),
+);
 
 it.effect(
   "end a call over its deadline as an unknown outcome",

@@ -1,9 +1,14 @@
-import { Effect, Schema as S } from "effect";
+import { Clock, Effect, Schema as S } from "effect";
+import {
+  type Answer,
+  type ChildList,
+  type ChildPage,
+  text,
+  walkChildren,
+  type WalkSteps,
+} from "./opencode-children.ts";
 import { uncertain } from "./operations.ts";
 import type { RuntimeFailure } from "./runtime.ts";
-
-/** Bound the pages of both lists of one session, because a service could always name a next one. */
-export const childPageLimit = 64;
 
 /** Bound the sessions that one walk places, far beyond what an attempt has room for. */
 export const stopSessionLimit = 1024;
@@ -11,44 +16,20 @@ export const stopSessionLimit = 1024;
 /** End a walk at this many lost pages, because each can take the whole time of a request. */
 export const stopLostPageLimit = 3;
 
-/** Choose one of the two lists that together hold every child of a session. */
-export type ChildList = {
-  /** Identify the session above the children. */
-  readonly parentID: string;
-
-  /** Ask for the archived children. An absent key asks for all others. */
-  readonly archived?: true;
-};
-
-/** Choose the children that nobody archived. */
-export function currentChildren(parentID: string): ChildList {
-  return {
-    parentID,
-  };
-}
-
-/** Choose the archived children, because an archived session can still work. */
-export function archivedChildren(parentID: string): ChildList {
-  return {
-    parentID,
-    archived: true,
-  };
-}
+/**
+ * Bound the time in which one walk sends requests, in milliseconds. The deadline of the whole stop
+ * is longer, so that the interrupts of the placed sessions still go out after a slow walk.
+ */
+export const stopWalkTime = 30_000;
 
 /** One page of a list of children whose entries nobody has checked. */
-export type SessionPage = {
-  /** Hold the entries in their order. */
-  readonly entries: readonly unknown[];
-
-  /** Name the next page, or nothing at the end of the list. */
-  readonly next: string | undefined;
-};
+export type UncheckedPage = ChildPage<unknown>;
 
 /** Read one page of a list. The first page has no cursor. */
 export type ReadSessionPage = (
   list: ChildList,
-  cursor: SessionPage["next"],
-) => Effect.Effect<SessionPage, RuntimeFailure>;
+  cursor: UncheckedPage["next"],
+) => Effect.Effect<UncheckedPage, RuntimeFailure>;
 
 /** The sessions that have a place below a session. */
 export type PlacedBelow = {
@@ -58,9 +39,6 @@ export type PlacedBelow = {
   /** Tell whether every page was read and every entry got a place. Otherwise work can hide. */
   readonly complete: boolean;
 };
-
-/** Require text with at least one character other than whitespace. */
-const text = S.String.check(S.isPattern(/\S/u));
 
 /** Describe the only fields that the place of a session depends on. */
 const sessionEntry = S.Struct({
@@ -85,6 +63,9 @@ type Walk = {
   /** Ask the service for one page. */
   readonly readPage: ReadSessionPage;
 
+  /** Name the time from which no request is sent, in milliseconds since the epoch. */
+  readonly deadline: number;
+
   /** Hold each placed session with the one directly above it, in the order found. */
   readonly sessions: Map<string, string>;
 
@@ -97,31 +78,31 @@ type Walk = {
   /** Tell whether the service named one more session than the walk may place. */
   isFull: boolean;
 
+  /** Tell whether a page was still wanted after the deadline. */
+  isLate: boolean;
+
   /** Count the pages whose request failed. */
   lostPages: number;
 };
 
 /** Begin a walk that has asked nothing yet. */
-function beginWalk(root: string, readPage: ReadSessionPage): Walk {
+function beginWalk(root: string, readPage: ReadSessionPage, now: number): Walk {
   return {
     root,
     readPage,
+    deadline: now + stopWalkTime,
     sessions: new Map(),
     complete: true,
     isAnswered: false,
     isFull: false,
+    isLate: false,
     lostPages: 0,
   };
 }
 
 /** Tell whether the walk has to end before it has asked about every session. */
-function isOver({ isFull, lostPages }: Walk) {
-  return isFull || lostPages >= stopLostPageLimit;
-}
-
-/** Decode one entry alone, so that an unreadable one cannot hide its siblings. */
-function readEntry(entry: unknown) {
-  return isSessionEntry(entry) ? entry : undefined;
+function hasReachedLimit({ isFull, isLate, lostPages }: Walk) {
+  return isFull || isLate || lostPages >= stopLostPageLimit;
 }
 
 /** Tell whether an entry belongs below this parent and has no place yet. */
@@ -132,13 +113,15 @@ function isNewChild({ root, sessions }: Walk, parent: string, { id, parentID }: 
   return parentID === parent && !isKnown;
 }
 
+/** Tell whether an entry is readable and can take a place below this parent. */
+function isPlaceable(walk: Walk, parent: string, entry: unknown): entry is SessionEntry {
+  return isSessionEntry(entry) && isNewChild(walk, parent, entry);
+}
+
 /** Give one entry its place below the parent, or note that something was left out. */
 function placeEntry(walk: Walk, parent: string, entry: unknown) {
-  const child = readEntry(entry);
-
-  const isPlaceable = child !== undefined && isNewChild(walk, parent, child);
-
-  if (!isPlaceable) {
+  // Each entry is judged alone, so that an unreadable one cannot hide its siblings.
+  if (!isPlaceable(walk, parent, entry)) {
     walk.complete = false;
 
     return;
@@ -152,31 +135,26 @@ function placeEntry(walk: Walk, parent: string, entry: unknown) {
     return;
   }
 
-  walk.sessions.set(child.id, parent);
+  walk.sessions.set(entry.id, parent);
 }
 
-/** The answer to the request for one page, or the fact that none arrived. */
-type PageAnswer =
-  /** The service answered with this page. */
-  | SessionPage
-  /** The request failed, so nobody knows what the rest of the list holds. */
-  | "lost";
-
-/** Request one page and count its answer or its loss. Only a denial stays a failure. */
-function requestPage(
+/** Send the request for one page and count its answer or its loss. Only a denial stays a failure. */
+function sendRequest(
   walk: Walk,
   list: ChildList,
-  cursor: SessionPage["next"],
-): Effect.Effect<PageAnswer, RuntimeFailure> {
+  cursor: UncheckedPage["next"],
+): Effect.Effect<Answer<UncheckedPage>, RuntimeFailure> {
   /** Remember that the service answers at all. */
-  function countAnswer(page: SessionPage): PageAnswer {
+  function countAnswer(page: UncheckedPage): Answer<UncheckedPage> {
     walk.isAnswered = true;
 
     return page;
   }
 
   /** Go on without this page, unless access has ended. */
-  function countLoss(failure: RuntimeFailure): Effect.Effect<PageAnswer, RuntimeFailure> {
+  function countLoss(
+    failure: RuntimeFailure,
+  ): Effect.Effect<Answer<UncheckedPage>, RuntimeFailure> {
     if (failure.reason === "Denied") {
       return Effect.fail(failure);
     }
@@ -191,51 +169,68 @@ function requestPage(
   return walk.readPage(list, cursor).pipe(Effect.map(countAnswer), Effect.catch(countLoss));
 }
 
-/** Place the entries of one list and return how many pages its session has left. */
-const readList = Effect.fn(function* (walk: Walk, list: ChildList, pages: number) {
-  let cursor: SessionPage["next"];
+/** Request one page, or end the walk without a request once its time has passed. */
+const requestPage = Effect.fn(function* (
+  walk: Walk,
+  list: ChildList,
+  cursor: UncheckedPage["next"],
+) {
+  const now = yield* Clock.currentTimeMillis;
 
-  for (let left = pages; left > 0; left -= 1) {
-    const page: PageAnswer = yield* requestPage(walk, list, cursor);
+  // Checked only when a page is wanted, so a walk that has asked everything stays complete.
+  if (now >= walk.deadline) {
+    walk.complete = false;
 
-    // Only this page named the next one, so the rest of the list is out of reach.
-    if (page === "lost") {
-      return left - 1;
-    }
+    walk.isLate = true;
 
-    for (const entry of page.entries) {
-      placeEntry(walk, list.parentID, entry);
-    }
-
-    const isLastPage = page.next === undefined || isOver(walk);
-
-    if (isLastPage) {
-      return left - 1;
-    }
-
-    cursor = page.next;
+    return "lost" as const;
   }
 
-  // A page that nobody read can hold a working session.
-  walk.complete = false;
-
-  return 0;
+  return yield* sendRequest(walk, list, cursor);
 });
 
-/** Place the children of one session. Its two lists share one limit. */
-const placeChildren = Effect.fn(function* (walk: Walk, parent: string) {
-  const left = yield* readList(walk, currentChildren(parent), childPageLimit);
-
-  if (isOver(walk)) {
-    return;
+/** Let a walk note whatever it cannot read or place, and go on with all the rest. */
+function stepsOf(walk: Walk): WalkSteps<unknown> {
+  /** Request one page for this walk. */
+  function readPage(list: ChildList, cursor: UncheckedPage["next"]) {
+    return requestPage(walk, list, cursor);
   }
 
-  yield* readList(walk, archivedChildren(parent), left);
-});
+  /** Give each entry of one page its place. */
+  function placeEntries(parent: string, entries: readonly unknown[]) {
+    return Effect.sync(
+      /** Judge the entries in their order, because the first place of a session counts. */
+      function placeEach() {
+        for (const entry of entries) {
+          placeEntry(walk, parent, entry);
+        }
+      },
+    );
+  }
+
+  /** Note that the walk leaves pages unread. */
+  function noteLeftPages() {
+    walk.complete = false;
+  }
+
+  /** Tell whether this walk has reached one of its limits. */
+  function isOver() {
+    return hasReachedLimit(walk);
+  }
+
+  return {
+    readPage,
+    placeEntries,
+    leavePages: Effect.sync(noteLeftPages),
+    isOver,
+    found: walk.sessions,
+  };
+}
 
 /**
  * Place every session below a session, level by level. The walk goes on past whatever it cannot
  * place, because a stop must still reach all others. The caller learns of it from `complete`.
+ * After `stopWalkTime` the walk sends no further request and returns what it has placed.
  * @param root The session at which the walk begins. It gets no place itself.
  * @param readPage Reads one page and leaves its entries unchecked.
  * @returns The placed sessions. The first place of a session counts. A denial ends the walk at once
@@ -247,19 +242,10 @@ export function placeBelow(
 ): Effect.Effect<PlacedBelow, RuntimeFailure> {
   return Effect.gen(
     /** Begin anew at each run, so that a repeated effect does not share what it has found. */
-    function* walkLevels() {
-      const walk = beginWalk(root, readPage);
+    function* placeLevels() {
+      const walk = beginWalk(root, readPage, yield* Clock.currentTimeMillis);
 
-      yield* placeChildren(walk, root);
-
-      // The loop also reaches the sessions that it adds, so it ends below the last level.
-      for (const session of walk.sessions.keys()) {
-        if (isOver(walk)) {
-          break;
-        }
-
-        yield* placeChildren(walk, session);
-      }
+      yield* walkChildren(root, stepsOf(walk));
 
       if (!walk.isAnswered) {
         return yield* uncertain;

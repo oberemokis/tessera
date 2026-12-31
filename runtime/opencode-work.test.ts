@@ -9,7 +9,9 @@ import {
   type CommandReport,
   type ObservedAttempt,
   observeWork,
+  provesEnd,
   type RunningJob,
+  turnUnit,
   type WorkReader,
   workReports,
   type WorkSnapshot,
@@ -166,13 +168,13 @@ const forgotten: CommandReport = {
   status: "missing",
 };
 
-const runningTurn = {
+const runningTurn: WorkObservation = {
   key: "ses_parent",
   outcome: "pending",
   process: "running",
 };
 
-const succeededTurn = {
+const succeededTurn: WorkObservation = {
   key: "ses_parent",
   outcome: "succeeded",
   process: "exited",
@@ -1498,7 +1500,7 @@ const heldBack = {
 };
 
 /** The unit of the command of the session without a start. */
-const strayUnit = {
+const strayUnit: NewWork = {
   key: strayKey,
   kind: "command",
   needs: "nothing",
@@ -1783,6 +1785,150 @@ test(
         unsaved: runningTurn,
       },
     );
+  },
+);
+
+const savedChild: NewWork = {
+  key: "msg_2/call_1",
+  kind: "child",
+  needs: "outcome",
+  native: {
+    session: "ses_a",
+    parent: "ses_parent",
+  },
+};
+
+const savedCommand: NewWork = {
+  key: "msg_2/call_2",
+  kind: "command",
+  needs: "check",
+  native: {
+    shell: "sh_a",
+    session: "ses_parent",
+  },
+};
+
+const savedChildCommand: NewWork = {
+  key: "msg_a2/call_1",
+  kind: "command",
+  needs: "check",
+  native: {
+    shell: "sh_b",
+    session: "ses_a",
+  },
+};
+
+/** Report a saved unit whose work still runs. */
+function savedRunning({ key }: NewWork): WorkObservation {
+  return {
+    key,
+    outcome: "pending",
+    process: "running",
+  };
+}
+
+/** Report a saved unit whose work ended well. */
+function savedSuccess({ key }: NewWork): WorkObservation {
+  return {
+    key,
+    outcome: "succeeded",
+    check: "passed",
+    process: "exited",
+  };
+}
+
+/** Report a saved unit whose end nothing proves. */
+function savedUnproven({ key }: NewWork): WorkObservation {
+  return {
+    key,
+    outcome: "unknown",
+    process: "unverifiable",
+  };
+}
+
+/** Pair the key of a unit with its identities at the host. */
+function identityByKey({ key, native }: NewWork): [string, NewWork["native"]] {
+  return [key, native];
+}
+
+/** Describe what the store returns about these units and their reports. */
+function savedWork(units: readonly NewWork[], observations: readonly WorkObservation[]): SavedWork {
+  return {
+    attemptId: target.attemptId,
+    record: {
+      units: units.map(enrollByHand),
+      observations,
+      cancelled: false,
+    },
+    native: new Map(units.map(identityByKey)),
+  };
+}
+
+/** One saved record and whether it alone proves the end of its attempt. */
+type SavedEndRow = {
+  /** Name what the record holds. */
+  readonly record: string;
+
+  /** Hold the enrolled units with their identities. */
+  readonly units: readonly NewWork[];
+
+  /** Hold the saved reports. */
+  readonly observations: readonly WorkObservation[];
+
+  /** Write the expected judgement. */
+  readonly ended: boolean;
+};
+
+const ownUnits: readonly NewWork[] = [turnUnit("ses_parent"), savedChild, savedCommand];
+
+const ownEnds: readonly WorkObservation[] = [
+  succeededTurn,
+  savedSuccess(savedChild),
+  savedSuccess(savedCommand),
+];
+
+test.each<SavedEndRow>([
+  {
+    record: "a running command of another session",
+    units: [...ownUnits, strayUnit],
+    observations: [...ownEnds, savedRunning(strayUnit)],
+    ended: true,
+  },
+  {
+    record: "an unproven command of another session",
+    units: [...ownUnits, strayUnit],
+    observations: [...ownEnds, savedUnproven(strayUnit)],
+    ended: true,
+  },
+  {
+    record: "a running command of the prompted session",
+    units: [turnUnit("ses_parent"), savedCommand, strayUnit],
+    observations: [succeededTurn, savedRunning(savedCommand), savedSuccess(strayUnit)],
+    ended: false,
+  },
+  {
+    record: "a running command of an enrolled child",
+    units: [turnUnit("ses_parent"), savedChild, savedChildCommand],
+    observations: [succeededTurn, savedSuccess(savedChild), savedRunning(savedChildCommand)],
+    ended: false,
+  },
+  {
+    record: "an open turn and an ended command of another session",
+    units: [turnUnit("ses_parent"), strayUnit],
+    observations: [runningTurn, savedSuccess(strayUnit)],
+    ended: false,
+  },
+  {
+    record: "no unit",
+    units: [],
+    observations: [],
+    ended: false,
+  },
+])(
+  "judge the saved end as $ended with $record",
+  /** Only a command of another session is left out of the judgement. */
+  function judgeSavedEnd({ units, observations, ended }) {
+    expectFacts(provesEnd(savedWork(units, observations)), ended);
   },
 );
 
@@ -2682,7 +2828,7 @@ function cancelAttempt() {
     function* saveCancellation() {
       const sql = yield* SqlClient.SqlClient;
 
-      yield* workStore(sql).cancel(target);
+      return yield* workStore(sql).cancel(target, provesEnd);
     },
   );
 }
@@ -3762,16 +3908,16 @@ postgresSuite(
 
         const held = await observe(service, open);
 
-        const released = await observe(service, closed);
+        const rested = await observe(service, closed);
 
         expectFacts(
           {
             held,
-            released,
+            rested,
           },
           {
             held: unconfirmed("ses_d"),
-            released: passedAdvance,
+            rested: passedAdvance,
           },
         );
       },
@@ -3800,22 +3946,22 @@ postgresSuite(
 
         const service = fakeService(open);
 
-        const first = await observe(service, open);
+        const beforeRest = await observe(service, open);
 
-        const second = await observe(service, running);
+        const whileRunning = await observe(service, running);
 
-        const third = await observe(service, killed);
+        const afterKill = await observe(service, killed);
 
         expectFacts(
           {
-            first,
-            second,
-            third,
+            beforeRest,
+            whileRunning,
+            afterKill,
           },
           {
-            first: unconfirmed("ses_c"),
-            second: waitingForStray,
-            third: passedAdvance,
+            beforeRest: unconfirmed("ses_c"),
+            whileRunning: waitingForStray,
+            afterKill: passedAdvance,
           },
         );
       },
@@ -3894,6 +4040,123 @@ postgresSuite(
               cancelled: true,
               decision,
             },
+          },
+        );
+      },
+      60000,
+    );
+
+    /** A command which starts after every end of the attempt is saved. */
+    type LaterCommandRow = {
+      /** Name the client whose session starts the command. */
+      readonly client: string;
+
+      /** Show the service while the command runs. */
+      readonly running: Scene;
+
+      /** Show the service after the command ended. */
+      readonly stopped: Scene;
+
+      /** Name the unit of the command. */
+      readonly key: string;
+
+      /** Write the answer to the cancellation. */
+      readonly answer: string;
+
+      /** Tell whether the attempt is cancelled then. */
+      readonly cancelled: boolean;
+
+      /** Write the decision after the command ended. */
+      readonly last: object;
+    };
+
+    /** The parent of the finished scene, which starts one more command after its end. */
+    const resumedParent = [
+      ...finishedScene(cleanExit, 0).parent,
+      reply("msg_10", commandCall("call_9", "sh_c")),
+      rest("msg_11"),
+    ];
+
+    test.each<LaterCommandRow>([
+      {
+        client: "a session of another client",
+        running: strayScene(strayMessages, stillRunning),
+        stopped: strayScene(strayReturned(0), cleanExit),
+        key: strayKey,
+        answer: "ended",
+        cancelled: false,
+        last: passedAdvance,
+      },
+      {
+        client: "the prompted session",
+        running: {
+          ...finishedScene(cleanExit, 0),
+          parent: resumedParent,
+          commands: new Map([
+            ["sh_a", cleanExit],
+            ["sh_c", stillRunning],
+          ]),
+        },
+        stopped: {
+          ...finishedScene(cleanExit, 0),
+          parent: [
+            ...resumedParent,
+            commandReturn("msg_12", "sh_c", 0),
+            reply("msg_13"),
+            rest("msg_14"),
+          ],
+          commands: new Map([
+            ["sh_a", cleanExit],
+            ["sh_c", cleanExit],
+          ]),
+        },
+        key: "msg_10/call_9",
+        answer: "cancelled",
+        cancelled: true,
+        last: {
+          decision: "advance",
+          result: "cancelled",
+          check: "passed",
+        },
+      },
+    ])(
+      "answer $answer when $client runs a command after the end",
+      /** The command holds the attempt back in both cases, until its end is saved. */
+      async function cancelBesideLaterCommand({ running, stopped, key, answer, cancelled, last }) {
+        await prepare();
+
+        const finished = finishedScene(cleanExit, 0);
+
+        const service = fakeService(finished);
+
+        const before = await observe(service, finished);
+
+        await observe(service, running);
+
+        const cancellation = await database().runPromise(cancelAttempt());
+
+        const held = await database().runPromise(observeAttempt(service.reader, running.parent));
+
+        const after = await observe(service, stopped);
+
+        expectFacts(
+          {
+            before,
+            cancellation,
+            held: cancellationOf(held),
+            after,
+          },
+          {
+            before: passedAdvance,
+            cancellation: answer,
+            held: {
+              cancelled,
+              decision: {
+                decision: "wait",
+                keys: [key],
+              },
+            },
+            after: last,
           },
         );
       },

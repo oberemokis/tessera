@@ -1,3 +1,4 @@
+import { Schema as S } from "effect";
 import type { Options } from "./opencode.ts";
 
 /** Answer one request of the adapter in the way of a test. `send` sends that request on. */
@@ -99,6 +100,15 @@ export function readsSession(request: Request) {
 }
 
 /**
+ * Recognize a read of a list of sessions.
+ * @param request Request of the adapter.
+ * @returns True for each page, with and without a parent in the query.
+ */
+export function listsSessions(request: Request) {
+  return readsPath(request, /^\/api\/session$/u);
+}
+
+/**
  * Recognize a read of the messages of a session.
  * @param request Request of the adapter.
  * @returns True for each page of the list, but not for a single message.
@@ -114,4 +124,168 @@ export function listsMessages(request: Request) {
  */
 export function readsServiceInfo(request: Request) {
   return readsPath(request, /^\/api\/info$/u);
+}
+
+/** Begin the ID of every session that only a test knows. */
+const inventedPrefix = "ses_invented_";
+
+/**
+ * Name a session that only a test knows. No other place may write this form.
+ * @param index Tells the invented sessions of one test apart.
+ * @returns The ID, for which `shownTree` lets a real session answer.
+ */
+export function inventedSession(index: number) {
+  return `${inventedPrefix}${index}`;
+}
+
+/** Tell whether the path of a request names a session that only a test knows. */
+function addressesInvented({ url }: Request) {
+  return new URL(url).pathname.startsWith(`/api/session/${inventedPrefix}`);
+}
+
+/** Address the same request to another session. */
+function readdressed(request: Request, session: string) {
+  const url = new URL(request.url);
+
+  url.pathname = url.pathname.replace(/^\/api\/session\/[^/]+/u, `/api/session/${session}`);
+
+  return new Request(url.href, request);
+}
+
+/** Name the session that a request interrupts, or nothing for any other request. */
+function interruptTarget({ url }: Request) {
+  return new URL(url).pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/u)?.[1];
+}
+
+/** The page of a list of children that one request asks for. */
+type ListQuery = {
+  /** Identify the session above the children. */
+  readonly parentID: string;
+
+  /** Tell whether the archived children are asked for instead of all others. */
+  readonly archived: boolean;
+
+  /** Name the page. The first page of a list has no cursor. */
+  readonly cursor: string | undefined;
+};
+
+/** Read which page of children a request asks for, or nothing for any other request. */
+function listQuery(request: Request): ListQuery | undefined {
+  const { searchParams } = new URL(request.url);
+
+  const parentID = listsSessions(request) ? searchParams.get("parentID") : null;
+
+  if (parentID === null) {
+    return undefined;
+  }
+
+  return {
+    parentID,
+    archived: searchParams.has("archived"),
+    cursor: searchParams.get("cursor") ?? undefined,
+  };
+}
+
+/** The sessions that a test shows beside those of the service. */
+type ShownTree = {
+  /** Identify a resting session that exists. It answers whatever is asked of an invented one. */
+  readonly standIn: string;
+
+  /** Answer one page of a list of children. Without an answer the request goes to the service. */
+  readonly answerList: (query: ListQuery) => Response | undefined;
+
+  /** Name the sessions that work until their interrupt, invented ones and real ones. */
+  readonly working: readonly string[];
+};
+
+/** Read the activity reply, which names each working session by its ID. */
+const activityReply = S.Struct({
+  /** Hold the entry of each working session. */
+  data: S.Record(S.String, S.Unknown),
+});
+
+/** Name one working session as the service lists its activity. */
+function runningEntry(session: string): [string, unknown] {
+  return [
+    session,
+    {
+      type: "running",
+    },
+  ];
+}
+
+/** Say in the reply to an interrupt that its target was working. */
+function reportWorking(name: string, value: unknown) {
+  return name === "interrupted" ? true : value;
+}
+
+/**
+ * Show a tree of sessions that only the transport of a test knows. Every ID in `working` is active
+ * until its interrupt, whatever its parent and whether or not a list names it.
+ * @param options Adapter options, whose own transport stays behind the tree.
+ * @param tree Answers the lists of children, names the working sessions and the one that stands in.
+ * @returns The options that show the tree, and the targets of all interrupts in their order.
+ */
+export function shownTree(options: Options, { standIn, answerList, working }: ShownTree) {
+  const send = options.fetch ?? fetch;
+
+  const interrupted: string[] = [];
+
+  const busy = new Set(working);
+
+  /** Add the sessions that still work to the activity of the real ones. */
+  async function addWorking(reply: Response) {
+    const { data } = S.decodeUnknownSync(activityReply)(await reply.json());
+
+    return Response.json({
+      data: {
+        ...data,
+        ...Object.fromEntries([...busy].map(runningEntry)),
+      },
+    });
+  }
+
+  /** Record an interrupt and let its target rest from then on. */
+  async function hearInterrupt(target: string, reach: () => Promise<Response>) {
+    interrupted.push(target);
+
+    const wasWorking = busy.delete(target);
+
+    const reply = await reach();
+
+    // The stand-in rests, so its reply says that nothing was interrupted. The product reads from
+    // this reply whether the target was working, so it has to say so for a working one.
+    return wasWorking ? Response.json(JSON.parse(await reply.text(), reportWorking)) : reply;
+  }
+
+  /** Answer for the shown sessions and send every other request to the service. */
+  async function showTree(request: Request, sendOn: () => Promise<Response>) {
+    /** Send the request on. The service knows no invented session, so the stand-in answers. */
+    function reach() {
+      return addressesInvented(request) ? send(readdressed(request, standIn)) : sendOn();
+    }
+
+    const query = listQuery(request);
+
+    const page = query ? answerList(query) : undefined;
+
+    if (page) {
+      return page;
+    }
+
+    const target = interruptTarget(request);
+
+    if (target !== undefined) {
+      return hearInterrupt(target, reach);
+    }
+
+    const reply = await reach();
+
+    return readsPath(request, /^\/api\/session\/active$/u) ? addWorking(reply) : reply;
+  }
+
+  return {
+    options: interceptedOptions(options, showTree),
+    interrupted,
+  };
 }

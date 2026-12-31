@@ -1,10 +1,13 @@
 import { expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
+import { TestClock } from "effect/testing";
+import type { ChildList } from "./opencode-children.ts";
 import {
-  type ChildList,
   placeBelow,
+  type PlacedBelow,
   type ReadSessionPage,
-  type SessionPage,
+  stopWalkTime,
+  type UncheckedPage,
 } from "./opencode-placement.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
@@ -30,7 +33,7 @@ function controlledLists({ lists, faults = new Map<string, RuntimeFailure["reaso
   const requests: string[] = [];
 
   /** Cut one page out of a list. Its cursor is the number of the page that follows. */
-  function pageOf(name: string, index: number): SessionPage {
+  function pageOf(name: string, index: number): UncheckedPage {
     const pages = lists.get(name) ?? [];
 
     const next = index + 1;
@@ -45,7 +48,7 @@ function controlledLists({ lists, faults = new Map<string, RuntimeFailure["reaso
   const readPage: ReadSessionPage = function readRecordedPage(list, cursor) {
     return Effect.suspend(
       /** Record at the time of the run, not when the effect is built. */
-      function recordRequest(): Effect.Effect<SessionPage, RuntimeFailure> {
+      function recordRequest(): Effect.Effect<UncheckedPage, RuntimeFailure> {
         const name = nameOf(list);
 
         const request = cursor === undefined ? name : `${name} after ${cursor}`;
@@ -103,6 +106,11 @@ function walkScripted(script: Script) {
   );
 }
 
+/** The walk answered and asked exactly as written. */
+function expectWalk(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
 /** Write the entry of a session below another one. */
 function entryOf(id: string, parentID: string) {
   return {
@@ -137,7 +145,7 @@ it.effect(
         ]),
       });
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_a", "ses_root"],
@@ -182,7 +190,7 @@ function besideSibling(entry: unknown): Script {
   };
 }
 
-const siblingRequests = [...bothLists("ses_root"), ...bothLists("ses_a")];
+const rootAndChildRequests = [...bothLists("ses_root"), ...bothLists("ses_a")];
 
 it.effect(
   "call the places complete when every entry can be placed",
@@ -191,7 +199,7 @@ it.effect(
     function* placeReadableEntries() {
       const observed = yield* walkScripted(besideSibling(entryOf("ses_x", "ses_root")));
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_x", "ses_root"],
@@ -226,6 +234,13 @@ it.effect.each<EntryRow>([
     },
   },
   {
+    situation: "an entry whose ID is a blank text",
+    entry: {
+      id: " ",
+      parentID: "ses_root",
+    },
+  },
+  {
     situation: "an entry that is no object",
     entry: "ses_x",
   },
@@ -246,7 +261,7 @@ it.effect.each<EntryRow>([
     function* refuseEntry({ entry }: EntryRow) {
       const observed = yield* walkScripted(besideSibling(entry));
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_a", "ses_root"],
@@ -254,7 +269,7 @@ it.effect.each<EntryRow>([
           ]),
           complete: false,
         },
-        requests: [...siblingRequests, ...bothLists("ses_d")],
+        requests: [...rootAndChildRequests, ...bothLists("ses_d")],
       });
     },
   ),
@@ -272,7 +287,7 @@ it.effect(
         ]),
       });
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_a", "ses_root"],
@@ -280,7 +295,7 @@ it.effect(
           ]),
           complete: false,
         },
-        requests: [...siblingRequests, ...bothLists("ses_d")],
+        requests: [...rootAndChildRequests, ...bothLists("ses_d")],
       });
     },
   ),
@@ -298,7 +313,7 @@ it.effect(
         ]),
       });
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_a", "ses_root"],
@@ -329,7 +344,7 @@ it.effect(
         ]),
       });
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map([
             ["ses_a", "ses_root"],
@@ -349,11 +364,26 @@ it.effect(
   ),
 );
 
+/** Write the entry of one numbered child of the root. */
+function childOfRoot(index: number) {
+  return entryOf(`ses_${index}`, "ses_root");
+}
+
+/** Keep the size of the outcome and whether it is complete. A failed walk has neither. */
+function summaryOf(answer: string | PlacedBelow) {
+  const places = typeof answer === "string" ? undefined : answer;
+
+  return {
+    placed: places?.sessions.size,
+    complete: places?.complete,
+  };
+}
+
 /** Write one page for each child of the root, so that each child costs one request. */
 function onePagePerChild(count: number) {
   /** Write the page that names one child. */
   function pageOfChild(_: unknown, index: number) {
-    return [entryOf(`ses_${index}`, "ses_root")];
+    return [childOfRoot(index)];
   }
 
   return Array.from(
@@ -381,12 +411,9 @@ function walkPages(count: number) {
         return request.startsWith("ses_root");
       }
 
-      const places = typeof observed.answer === "string" ? undefined : observed.answer;
-
       return {
         rootPages: observed.requests.filter(asksRoot).length,
-        placed: places?.sessions.size,
-        complete: places?.complete,
+        ...summaryOf(observed.answer),
       };
     },
   );
@@ -401,10 +428,12 @@ it.effect(
 
       const beyond = yield* walkPages(64);
 
-      expect({
+      const walks = {
         within,
         beyond,
-      }).toStrictEqual({
+      };
+
+      expectWalk(walks, {
         within: {
           rootPages: 64,
           placed: 64,
@@ -427,7 +456,7 @@ function walkChildren(count: number) {
     function* countPlaces() {
       /** Write the entry of one child. */
       function childAt(_: unknown, index: number) {
-        return entryOf(`ses_${index}`, "ses_root");
+        return childOfRoot(index);
       }
 
       const children = Array.from(
@@ -441,12 +470,9 @@ function walkChildren(count: number) {
         lists: new Map<string, Pages>([["ses_root", [children]]]),
       });
 
-      const places = typeof observed.answer === "string" ? undefined : observed.answer;
-
       return {
         requests: observed.requests.length,
-        placed: places?.sessions.size,
-        complete: places?.complete,
+        ...summaryOf(observed.answer),
       };
     },
   );
@@ -461,10 +487,12 @@ it.effect(
 
       const overLimit = yield* walkChildren(1025);
 
-      expect({
+      const walks = {
         atLimit,
         overLimit,
-      }).toStrictEqual({
+      };
+
+      expectWalk(walks, {
         atLimit: {
           requests: 2050,
           placed: 1024,
@@ -496,7 +524,7 @@ type LostRow = {
 };
 
 /** Script two children of the root, one on each page, the second with a child of its own. */
-function lostScript(
+function faultyScript(
   lost: readonly string[],
   reason: RuntimeFailure["reason"] = "UnknownOutcome",
 ): Script {
@@ -558,9 +586,9 @@ it.effect.each<LostRow>([
   Effect.fn(
     /** Every lost page leaves the places incomplete. */
     function* walkPastLoss({ lost, sessions, requests }: LostRow) {
-      const observed = yield* walkScripted(lostScript(lost));
+      const observed = yield* walkScripted(faultyScript(lost));
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: {
           sessions: new Map(sessions),
           complete: false,
@@ -577,12 +605,130 @@ it.effect(
     /** The row above with one answered list is the control. */
     function* refuseSilentService() {
       const observed = yield* walkScripted(
-        lostScript(["ses_root", "ses_root archived"], "Unavailable"),
+        faultyScript(["ses_root", "ses_root archived"], "Unavailable"),
       );
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: "UnknownOutcome",
         requests: ["ses_root", "ses_root archived"],
+      });
+    },
+  ),
+);
+
+/** Let every page of a list arrive only after the given time. */
+function slowed(readPage: ReadSessionPage, pageTime: number): ReadSessionPage {
+  /** Answer as the other reader does, only later. */
+  return function readSlowly(list, cursor) {
+    return Effect.delay(readPage(list, cursor), pageTime);
+  };
+}
+
+/** Walk below the root with slow pages and give the walk far more time than it needs. */
+function walkSlowly(script: Script, pageTime: number) {
+  return Effect.gen(
+    /** Run the walk beside the clock, because each page waits for it. */
+    function* walkAgainstClock() {
+      const service = controlledLists(script);
+
+      const walk = yield* placeBelow("ses_root", slowed(service.readPage, pageTime)).pipe(
+        Effect.forkChild,
+      );
+
+      yield* TestClock.adjust(stopWalkTime * 10);
+
+      const answer = yield* Fiber.join(walk);
+
+      return {
+        answer,
+        requests: service.requests,
+      };
+    },
+  );
+}
+
+/** One walk whose pages take time, and where that time ends it. */
+type SlowRow = {
+  /** Name the outcome, as the title of the test. */
+  readonly outcome: string;
+
+  /** Supply the lists of the service. */
+  readonly script: Script;
+
+  /** Take this share of the time of a walk for each page. */
+  readonly share: number;
+
+  /** Write every placed session with the one above it. */
+  readonly sessions: readonly (readonly [string, string])[];
+
+  /** Write all requests of the walk. */
+  readonly requests: readonly string[];
+
+  /** Tell whether nothing has been left out. */
+  readonly complete: boolean;
+};
+
+it.effect.each<SlowRow>([
+  {
+    outcome: "place the whole tree when its pages take no time",
+    script: faultyScript([]),
+    share: 0,
+    sessions: wholeTree,
+    requests: [
+      ...rootRequests,
+      ...bothLists("ses_a"),
+      ...bothLists("ses_b"),
+      ...bothLists("ses_d"),
+    ],
+    complete: true,
+  },
+  {
+    outcome: "ask for no further page of a list once the time has passed",
+    script: faultyScript([]),
+    share: 1.1,
+    sessions: [["ses_a", "ses_root"]],
+    requests: ["ses_root"],
+    complete: false,
+  },
+  {
+    outcome: "ask for no archived list once the time has passed",
+    script: faultyScript([]),
+    share: 0.6,
+    sessions: bothChildren,
+    requests: ["ses_root", "ses_root after 1"],
+    complete: false,
+  },
+  {
+    outcome: "ask about no further session once the time has passed",
+    script: faultyScript([]),
+    share: 0.4,
+    sessions: bothChildren,
+    requests: rootRequests,
+    complete: false,
+  },
+  {
+    outcome: "call a walk complete whose last page arrives after its time",
+    script: {
+      lists: new Map<string, Pages>([["ses_root", [[entryOf("ses_a", "ses_root")]]]]),
+    },
+    share: 0.3,
+    sessions: [["ses_a", "ses_root"]],
+    requests: [...bothLists("ses_root"), ...bothLists("ses_a")],
+    complete: true,
+  },
+])(
+  "$outcome",
+  Effect.fn(
+    /** A request that is under way finishes, so its entries are placed. */
+    function* boundWalkTime({ script, share, sessions, requests, complete }: SlowRow) {
+      const observed = yield* walkSlowly(script, stopWalkTime * share);
+
+      expectWalk(observed, {
+        answer: {
+          sessions: new Map(sessions),
+          complete,
+        },
+        requests,
       });
     },
   ),
@@ -615,9 +761,9 @@ it.effect.each<DenialRow>([
   Effect.fn(
     /** Places that were answered before are not given out after a denial. */
     function* endAtDenial({ at, requests }: DenialRow) {
-      const observed = yield* walkScripted(lostScript([at], "Denied"));
+      const observed = yield* walkScripted(faultyScript([at], "Denied"));
 
-      expect(observed).toStrictEqual({
+      expectWalk(observed, {
         answer: "Denied",
         requests,
       });

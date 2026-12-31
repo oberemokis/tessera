@@ -28,6 +28,7 @@ import { negotiate } from "./negotiation.ts";
 import { activationEvidence, routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { openCodeAnswers } from "./opencode-answers.ts";
 import { hasForbiddenCall } from "./opencode-restrictions.ts";
+import { provesEnd } from "./opencode-work.ts";
 import { openCode, openCodeExecutor, type Options } from "./opencode.ts";
 import { migrateOperations, type SubmissionGuard } from "./operations.ts";
 import type { ControlEvidence } from "./restrictions.ts";
@@ -3638,7 +3639,7 @@ postgresSuite(
     async function saveCancellation() {
       const sql = await database().runPromise(loadSql);
 
-      await database().runPromise(workStore(sql).cancel(target));
+      await database().runPromise(workStore(sql).cancel(target, provesEnd));
     }
 
     /** Leave the attempt as it is. */

@@ -1,14 +1,8 @@
 import { isShellNotFoundError } from "@opencode/client";
 import { Effect, Schema as S } from "effect";
 import type { ChildUse } from "./child-limits.ts";
-import {
-  archivedChildren,
-  type ChildList,
-  childPageLimit,
-  currentChildren,
-  placeBelow,
-  type SessionPage,
-} from "./opencode-placement.ts";
+import { type ChildList, type ChildPage, text, walkChildren } from "./opencode-children.ts";
+import { placeBelow, type UncheckedPage } from "./opencode-placement.ts";
 import type { WorkStopper } from "./opencode-stop.ts";
 import { amount, usageFields } from "./opencode-usage.ts";
 import type { CommandReport, ObservedAttempt, RunningJob, WorkReader } from "./opencode-work.ts";
@@ -46,8 +40,8 @@ type Transport = Pick<
   readonly sessionActivity: ReturnType<typeof bindSessionTransport>["sessionActivity"];
 };
 
-/** Require text with at least one character other than whitespace. */
-const text = S.String.check(S.isPattern(/\S/u));
+/** Send a request between two checks of the access of one target. */
+type WhileAllowed = ReturnType<Transport["guard"]>;
 
 /** Describe a reply about one command. */
 const commandReply = S.Struct({
@@ -278,17 +272,8 @@ function readJobs(reply: unknown) {
   return decodeJobs(reply).pipe(Effect.map(runningJobs), Effect.mapError(unknownOperationOutcome));
 }
 
-/** One checked page of a list of children. */
-type ChildPage = {
-  /** Hold the children in their order. */
-  readonly children: readonly ListedSession[];
-
-  /** Name the next page, or nothing at the end of the list. */
-  readonly next: string | undefined;
-};
-
 /** Describe the request for one page. The first page of a list has no cursor. */
-function childQuery(list: ChildList, cursor: ChildPage["next"]) {
+function childQuery(list: ChildList, cursor: UncheckedPage["next"]) {
   const firstPage = {
     ...list,
     limit: childPageSize,
@@ -308,7 +293,7 @@ function nextPage({ data, cursor }: EntryPage) {
 }
 
 /** Translate a page with unchecked entries into the terms of a walk. */
-function pageOfEntries(page: EntryPage): SessionPage {
+function pageOfEntries(page: EntryPage): UncheckedPage {
   return {
     entries: page.data,
     next: nextPage(page),
@@ -336,10 +321,12 @@ const readChildPage = Effect.fn(function* (parent: string, directory: string, re
     return yield* uncertain;
   }
 
-  return {
-    children: page.data,
+  const checked: ChildPage<ListedSession> = {
+    entries: page.data,
     next: nextPage(page),
   };
+
+  return checked;
 });
 
 /** One session below the root of a walk. */
@@ -393,6 +380,11 @@ const placeChildren = Effect.fn(function* (
     return yield* uncertain;
   }
 });
+
+/** Never end a walk early, because whatever stays unclear already fails it. */
+function neverOver() {
+  return false;
+}
 
 /** Name the session directly above each found session, in the order found. */
 function parentsOf(below: Walk["below"]): ReadonlyMap<string, string> {
@@ -514,24 +506,40 @@ export function bindBackgroundWork(transport: Transport) {
     sessionActivity,
   } = transport;
 
+  /** Send one read under the access rule and the common deadline. */
+  function sendRead<A>(whileAllowed: WhileAllowed, request: (signal: AbortSignal) => Promise<A>) {
+    /** Check access around the request. */
+    function sendGuarded(signal: AbortSignal) {
+      /** Send the request once. */
+      function sendOnce() {
+        return request(signal);
+      }
+
+      return whileAllowed(sendOnce);
+    }
+
+    return bounded(sendGuarded);
+  }
+
+  /** Request one page of a list of children. The caller decodes the reply. */
+  function requestChildren(
+    whileAllowed: WhileAllowed,
+    list: ChildList,
+    cursor: UncheckedPage["next"],
+  ) {
+    /** Request the page. */
+    function requestPage(signal: AbortSignal) {
+      return client.session.list(childQuery(list, cursor), {
+        signal,
+      });
+    }
+
+    return sendRead(whileAllowed, requestPage);
+  }
+
   /** Bind every read to the access of one target. */
   function workReader(target: Target): BackgroundReader {
     const whileAllowed = guard(target, "observe");
-
-    /** Send one read under the access rule and the common deadline. */
-    function sendRead<A>(request: (signal: AbortSignal) => Promise<A>) {
-      /** Check access around the request. */
-      function sendGuarded(signal: AbortSignal) {
-        /** Send the request once. */
-        function sendOnce() {
-          return request(signal);
-        }
-
-        return whileAllowed(sendOnce);
-      }
-
-      return bounded(sendGuarded);
-    }
 
     /** Read all messages of a session in their order. */
     function history(session: string) {
@@ -552,7 +560,7 @@ export function bindBackgroundWork(transport: Transport) {
         );
       }
 
-      return sendRead(requestInbox).pipe(Effect.flatMap(readInbox));
+      return sendRead(whileAllowed, requestInbox).pipe(Effect.flatMap(readInbox));
     }
 
     /** Read one command by the ID of its shell. */
@@ -580,7 +588,7 @@ export function bindBackgroundWork(transport: Transport) {
         return readCommand(shell, reply);
       }
 
-      return sendRead(requestCommand).pipe(Effect.flatMap(readReply));
+      return sendRead(whileAllowed, requestCommand).pipe(Effect.flatMap(readReply));
     }
 
     /** List the running jobs of a session and of all sessions below it. */
@@ -599,66 +607,38 @@ export function bindBackgroundWork(transport: Transport) {
         );
       }
 
-      return sendRead(requestJobs).pipe(Effect.flatMap(readJobs));
+      return sendRead(whileAllowed, requestJobs).pipe(Effect.flatMap(readJobs));
     }
 
     /** Read one page of a list of children. */
-    function childPage(list: ChildList, cursor: ChildPage["next"]) {
-      /** Request the page. */
-      function requestPage(signal: AbortSignal) {
-        return client.session.list(childQuery(list, cursor), {
-          signal,
-        });
-      }
-
+    function childPage(list: ChildList, cursor: UncheckedPage["next"]) {
       /** Check the reply against the parent that this request named. */
       function readReply(reply: unknown) {
         return readChildPage(list.parentID, directory, reply);
       }
 
-      return sendRead(requestPage).pipe(Effect.flatMap(readReply));
+      return requestChildren(whileAllowed, list, cursor).pipe(Effect.flatMap(readReply));
     }
 
-    /** Read all pages of one list and return how many pages its session has left. */
-    const readList = Effect.fn(function* (walk: Walk, list: ChildList, pages: number) {
-      let cursor: ChildPage["next"];
-
-      for (let left = pages; left > 0; left -= 1) {
-        const page: ChildPage = yield* childPage(list, cursor);
-
-        yield* placeChildren(walk, list.parentID, page.children);
-
-        if (page.next === undefined) {
-          return left - 1;
-        }
-
-        cursor = page.next;
-      }
-
-      // A page that nobody read can hold a working session.
-      return yield* uncertain;
-    });
-
-    /** Find every child of one session. Its two lists share one limit. */
-    const findChildren = Effect.fn(function* (walk: Walk, parent: string) {
-      const left = yield* readList(walk, currentChildren(parent), childPageLimit);
-
-      yield* readList(walk, archivedChildren(parent), left);
-    });
-
-    /** Walk through all sessions below a session. */
+    /** Find all sessions below a session. Whatever stays unclear makes the answer uncertain. */
     const walkBelow = Effect.fn(function* (session: string) {
       const walk: Walk = {
         root: session,
         below: new Map(),
       };
 
-      yield* findChildren(walk, session);
-
-      // The loop also reaches the sessions that it adds, so it ends below the last level.
-      for (const found of walk.below.keys()) {
-        yield* findChildren(walk, found);
+      /** Add the children of one page to this walk. */
+      function placeEntries(parent: string, children: readonly ListedSession[]) {
+        return placeChildren(walk, parent, children);
       }
+
+      yield* walkChildren(session, {
+        readPage: childPage,
+        placeEntries,
+        leavePages: Effect.fail(uncertain),
+        isOver: neverOver,
+        found: walk.below,
+      });
 
       return walk.below;
     });
@@ -689,20 +669,8 @@ export function bindBackgroundWork(transport: Transport) {
     const whileAllowed = guard(target, "observe");
 
     /** Read one page of a list without a check of its entries. */
-    function readPage(list: ChildList, cursor: SessionPage["next"]) {
-      /** Check access before the request and after its reply. */
-      function sendGuarded(signal: AbortSignal) {
-        /** Request the page. */
-        function requestPage() {
-          return client.session.list(childQuery(list, cursor), {
-            signal,
-          });
-        }
-
-        return whileAllowed(requestPage);
-      }
-
-      return bounded(sendGuarded).pipe(Effect.flatMap(readEntryPage));
+    function readPage(list: ChildList, cursor: UncheckedPage["next"]) {
+      return requestChildren(whileAllowed, list, cursor).pipe(Effect.flatMap(readEntryPage));
     }
 
     /**
