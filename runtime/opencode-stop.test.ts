@@ -1777,14 +1777,62 @@ it.effect(
 
       const interrupts = sessions.map(interruptOf).map(service.countOf);
 
+      // The time of a phase ends with its first sixteen losses, so this takes three passes. The
+      // fourth read of the jobs finds everything at rest.
+      const looks = service.countOf("jobs ses_parent");
+
       expectStop(
         {
           answer,
           interrupts,
+          looks,
         },
         {
           answer: "requested",
           interrupts: onceEach(41),
+          looks: 4,
+        },
+      );
+    },
+  ),
+);
+
+it.effect(
+  "end after a pass without any answer although one descendant was not asked",
+  Effect.fn(
+    /** Sixteen interrupts take the time of their phase, so the last descendant is never asked. */
+    function* endAtSilentPass() {
+      const sessions = numbered("ses", 17);
+
+      const interrupts = sessions.map(interruptOf);
+
+      /** Lose the answer of the second request of one name, which the second pass sends. */
+      function loseSecond(request: string) {
+        return faultAt(request, 2);
+      }
+
+      const service = pacedService(
+        {
+          jobs: [],
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions.toReversed()),
+          faults: [...reads, ...interrupts, "interrupt ses_parent"].map(loseSecond),
+        },
+        timeFor(interrupts, requestTimeout),
+      );
+
+      const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
+
+      expectStop(
+        {
+          answer,
+          looks: service.countOf("jobs ses_parent"),
+          last: service.countOf("interrupt ses_17"),
+        },
+        {
+          answer: "UnknownOutcome",
+          looks: 2,
+          last: 0,
         },
       );
     },
