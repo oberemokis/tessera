@@ -106,7 +106,7 @@ within this group. Each issue also lists its other prerequisites.
 - [E-12](https://github.com/oberemokis/tessera/issues/98) Close the review findings on imported outputs before a production host uses them (proposal)
 - [E-13](https://github.com/oberemokis/tessera/issues/101) Harden restricted stages before a production route uses them (proposal)
 - [E-14](https://github.com/oberemokis/tessera/issues/105) Stop every known child session and keep a proven end (proposal)
-- [E-15](https://github.com/oberemokis/tessera/issues/108) Correct the small review findings on restricted stages and approved host writes (proposal)
+- [E-15](https://github.com/oberemokis/tessera/issues/108) Correct the small findings that the last reviews left open (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 
