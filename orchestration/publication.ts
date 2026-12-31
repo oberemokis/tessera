@@ -940,7 +940,7 @@ type Delivery = {
 
   /** Hold why the route could not carry the push. Only the judgement of the route sets it. */
   withheld:
-    /** No recorded decision enables the route. */
+    /** No recorded decision enables a push of this project to this repository with this account. */
     | "disabled"
     /** The route has never stopped the push. */
     | null;

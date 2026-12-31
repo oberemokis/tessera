@@ -114,7 +114,7 @@ export const FeedbackReason = S.Literals([
   "link",
   /** A commit is not a complete object ID. */
   "revision",
-  /** No recorded decision enables this kind of text for the destination. */
+  /** No recorded decision names this project, repository, account and kind of text. */
   "disabled",
   /** The run did not start from this issue. */
   "origin",
