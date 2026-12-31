@@ -413,10 +413,14 @@ After the mark, another try needs a new request ID and a new approval. `stored` 
 that an operation without an effect exists. It does not tell the last two moments
 apart, and a receipt without it makes no statement.
 
-A merge also compares the terms of its decision. If they change after the checks of the
-merge began, the call ends as if the decision were gone, with the reason `notAdopted`.
-These checks begin after the mark. A decision that changes before the mark does not end
-the call, because the checks then use the new terms.
+A merge also compares the terms of its decision with those that the call planned the
+merge under. Any difference ends the call as if the decision were gone, with the reason
+`notAdopted`. The table above then says what stays in the store. A later call plans the
+merge again under the decision that is recorded then. If the first call stopped before
+the mark, the later one can still send the stored operation, also under changed terms,
+as long as the decision requires the same checks. If it requires other checks, the
+stored operation is another write. The later call is then denied as `conflict`, and the
+merge needs a new request ID and a new approval.
 
 The alias of a push can also leave the configuration during the call. This is no
 missing decision, and nothing is sent. A call that finds it before the mark fails, and
@@ -902,16 +906,17 @@ The receipt says what is known about the merge:
   those of the head, and a line of its message names the operation.
 - `refused` means that this operation merged nothing. It gives the reason only if
   this call saw one. A repeat sends nothing, unless the call stopped
-  [before the mark](#recorded-decisions) and the cause is gone. Either a missing
-  decision (`notAdopted`) is back, or a lost right (`forbidden`) is back and the
-  approval was not revoked.
+  [before the mark](#recorded-decisions) and the cause is gone. Either a decision that
+  requires the same checks is recorded by then (`notAdopted`), or a lost right
+  (`forbidden`) is back and the approval was not revoked.
 - `uncertain` means that a merge may have been sent, but this proof is missing. The
   call looks for the merge once and never sends it again. A repeat of the same
   request only looks again. The reason is `mergedElsewhere` if a repeat finds the
   change merged by a commit that does not name the operation.
 
-A repeat needs the earlier decision of the owner. If that decision is gone or requires
-other checks, the repeat fails with `HostDenied` and does not look for the merge.
+A repeat needs a decision of the owner that requires the same checks. If the decision is
+gone or requires other checks, the repeat fails with `HostDenied` and does not look for
+the merge.
 
 If the approval ends before anything is sent, the receipt says `refused` with the
 reason `forbidden`. It does not say whether an operation is stored. An ended decision

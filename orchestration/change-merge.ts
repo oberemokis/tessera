@@ -234,17 +234,24 @@ type ApprovedMerge = MergeRoute & {
 
 /** Hold one merge that a recorded decision permits to send. */
 type RoutedMerge = ApprovedMerge & {
-  /** Supply a copy of the owner's decision for the target, as it was when this route was judged. */
+  /** Supply the copy of the owner's decision from the plan, which every check of the merge uses. */
   readonly adoption: MergeAdoption;
 };
 
-/** Hold the operation of one merge with its exact bytes. */
+/** Hold the operation of one merge with its exact bytes and the decision behind them. */
 type MergePlan = {
   /** Describe the merge as a host operation. */
   readonly intent: HostIntent;
 
   /** Supply the bytes that the intent names by their digest. */
   readonly payload: Uint8Array;
+
+  /** Supply a copy of the owner's decision, as it was when the merge was planned. */
+  readonly adoption:
+    /** The merge can be sent only while the recorded decision equals this one. */
+    | MergeAdoption
+    /** No decision permitted the merge, so it is planned only to audit its refusal. */
+    | undefined;
 };
 
 /** Hold one planned merge with everything that carries it out. */
@@ -304,19 +311,29 @@ function recordedAdoption(
   );
 }
 
-/** List the checks that the decision requires for the head. */
-function requiredChecks(
+/** Copy the decision that is recorded now for the target of an approved candidate. */
+function copiedAdoption(
   request: MergeRequest,
   services: MergeServices,
-): MergePayloadTerms["checks"] {
-  const adoption = recordedAdoption(request, request.candidate.targetBranch, services);
+): Result.Result<MergeAdoption, MergeReason> {
+  const recorded = recordedAdoption(request, request.candidate.targetBranch, services);
 
+  /** Copy the terms, because the recorded object can change in place while a host answers. */
+  function copy(adoption: MergeAdoption) {
+    return structuredClone(adoption);
+  }
+
+  return Result.map(recorded, copy);
+}
+
+/** List the checks that the decision of a plan requires for the head. */
+function requiredChecks(adoption: MergePlan["adoption"]): MergePayloadTerms["checks"] {
   // A refusal is audited under its intent, so a merge without a decision is planned as well.
-  return Result.isFailure(adoption) ? [] : adoption.success.checks.checks;
+  return adoption === undefined ? [] : adoption.checks.checks;
 }
 
 /** Build the exact bytes that an approval of the candidate covers. */
-function payloadOf(request: MergeRequest, services: MergeServices) {
+function payloadOf(request: MergeRequest, adoption: MergePlan["adoption"]) {
   const { destination, candidate, message } = request;
 
   const { apiRoot, repositoryId } = destination;
@@ -327,7 +344,7 @@ function payloadOf(request: MergeRequest, services: MergeServices) {
       repositoryId,
     },
     candidate,
-    checks: requiredChecks(request, services),
+    checks: requiredChecks(adoption),
     message,
   });
 }
@@ -370,7 +387,11 @@ function mergePlan(
     return Result.fail(change.failure);
   }
 
-  const payload = payloadOf(request, services);
+  const recorded = copiedAdoption(request, services);
+
+  const adoption = Result.isFailure(recorded) ? undefined : recorded.success;
+
+  const payload = payloadOf(request, adoption);
 
   const intent = decodeHostIntent(intentFields(request, change.success, payload));
 
@@ -382,6 +403,7 @@ function mergePlan(
   const plan: MergePlan = {
     intent: intent.success,
     payload,
+    adoption,
   };
 
   return Result.succeed(plan);
@@ -452,7 +474,10 @@ function approvedMerge({
   return Result.map(routeOf(request, services), withCandidate);
 }
 
-/** Collect what the sending of a planned merge needs, or the first reason against it. */
+/**
+ * Collect what the sending of a planned merge needs, or the first reason against it. The decision
+ * that is recorded now must equal the one of the plan in every term.
+ */
 function routedMerge(planned: PlannedMerge): Result.Result<RoutedMerge, MergeReason> {
   const approved = approvedMerge(planned);
 
@@ -460,18 +485,28 @@ function routedMerge(planned: PlannedMerge): Result.Result<RoutedMerge, MergeRea
     return Result.fail(approved.failure);
   }
 
-  const { request, services } = planned;
+  const { request, plan, services } = planned;
 
-  const adoption = recordedAdoption(request, request.candidate.targetBranch, services);
+  const present = copiedAdoption(request, services);
 
-  if (Result.isFailure(adoption)) {
-    return Result.fail(adoption.failure);
+  if (Result.isFailure(present)) {
+    return Result.fail(present.failure);
+  }
+
+  const { adoption } = plan;
+
+  // A decision that is recorded only after the plan did not permit this merge.
+  if (adoption === undefined) {
+    return Result.fail("notAdopted");
+  }
+
+  if (!isDeepStrictEqual(present.success, adoption)) {
+    return Result.fail("notAdopted");
   }
 
   const routed: RoutedMerge = {
     ...approved.success,
-    // The recorded object can change in place while a host answers, so the checks use a copy.
-    adoption: structuredClone(adoption.success),
+    adoption,
   };
 
   return Result.succeed(routed);
@@ -900,13 +935,6 @@ type MergeCall = {
   /** State whether this call started the checks that end with the write. */
   started: boolean;
 
-  /** Hold the decision that the checks of this call use. */
-  decision:
-    /** The reviews, the discussions and the checks are judged under these terms. */
-    | MergeAdoption
-    /** The checks have not started. */
-    | undefined;
-
   /** State whether this call looked for an effect, which it does only after a write can be out. */
   observed: boolean;
 
@@ -947,7 +975,7 @@ function observeMerge(
 
 /** Name why a planned merge cannot be sent now. It asks no host. */
 function routeRefusal(planned: PlannedMerge):
-  /** No decision or no configuration carries the merge. */
+  /** No configuration or no decision carries the merge, or the decision differs from the plan. */
   | MergeReason
   /** The merge can be sent. */
   | undefined {
@@ -956,27 +984,13 @@ function routeRefusal(planned: PlannedMerge):
   return Result.isFailure(routed) ? routed.failure : undefined;
 }
 
-/**
- * Detect a decision that changed after the checks of a call began. The reviews and the checks were
- * judged under the earlier terms, so they prove nothing about the present ones.
- */
-function hasNewTerms({ decision }: MergeCall, { adoption }: RoutedMerge) {
-  return decision !== undefined && !isDeepStrictEqual(decision, adoption);
-}
-
 /** Describe a planned merge for the shared delivery. */
 function hostWriteOf(planned: PlannedMerge, call: MergeCall): HostWrite<MergeReason> {
   const { plan, services } = planned;
 
-  /** Judge the route again for each use, and refuse terms that the checks did not use. */
+  /** Judge the route again for each use, because the decision can change during the call. */
   function withheld() {
-    const routed = routedMerge(planned);
-
-    if (Result.isFailure(routed)) {
-      return routed.failure;
-    }
-
-    return hasNewTerms(call, routed.success) ? "notAdopted" : undefined;
+    return routeRefusal(planned);
   }
 
   /** Look for the merge that an earlier write can have caused. */
@@ -999,9 +1013,6 @@ function hostWriteOf(planned: PlannedMerge, call: MergeCall): HostWrite<MergeRea
     if (Result.isFailure(routed)) {
       return Effect.fail(routed.failure);
     }
-
-    // The route is judged again after the last check and must then find the same decision.
-    call.decision = routed.success.adoption;
 
     return contactDestination(routed.success, attempt, mayStillSend, progress);
   }
@@ -1106,9 +1117,10 @@ function endsUnsent({ reason }: HostDenied, { started, observed }: MergeCall) {
 
 /** Describe a merge whose approval was denied before anything was sent. */
 function deniedReceipt(planned: PlannedMerge): MergeReceipt {
-  // The approval covers the checks of the decision. Without the decision its digest differs, and
-  // the store denies it before the route is judged, so the reason of the route is found here. The
-  // denial does not say whether an operation is stored, so the receipt does not state it either.
+  // The approval covers the checks of the decision. A merge that was planned without the decision
+  // has another digest, and the store denies it before the route is judged, so the reason of the
+  // route is found here, even if the decision is back by then. The denial does not say whether an
+  // operation is stored, so the receipt does not state it either.
   return refusedReceipt(routeRefusal(planned) ?? "forbidden");
 }
 
@@ -1142,7 +1154,6 @@ function deliverMerge(
     function deliver() {
       const call: MergeCall = {
         started: false,
-        decision: undefined,
         observed: false,
         foreign: false,
       };
@@ -1175,10 +1186,13 @@ function deliverMerge(
  * it. A merge counts as published only if its commit joins the approved head, has the files of
  * that head and names the operation. Without this proof the outcome stays uncertain.
  *
+ * Each call plans the merge under the decision that is recorded then. If the recorded decision
+ * differs from that one in any term before the merge is sent, the merge ends as `notAdopted`.
+ *
  * A merge that no decision permits leaves no operation in the store, and its approval stays usable.
- * If the decision is withdrawn only after the operation was stored, or its terms change after the
- * checks of the merge began, the receipt can say in `stored` that the operation is stored. A
- * receipt without this field makes no statement about an operation.
+ * If the decision is withdrawn or changed only after the operation was stored, the receipt can say
+ * in `stored` that the operation is stored. A receipt without this field makes no statement about
+ * an operation.
  * @param request Requested merge with the approved candidate.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials, decisions and checks.

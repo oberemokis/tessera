@@ -7,7 +7,7 @@ import { coversTarget, type RouteTarget } from "./host-write.ts";
 export const MergeReason = S.Literals([
   /**
    * No recorded decision names this project, repository, account, target branch and method, or the
-   * decision has changed since the checks of the merge began.
+   * decision differs from the one that the merge was planned under.
    */
   "notAdopted",
   /** The merge would go through a queue, which no decision can adopt. */
