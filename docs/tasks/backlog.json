@@ -11069,6 +11069,76 @@
       "area": "G"
     },
     {
+      "id": "G-26",
+      "title": "Correct the remaining review findings on runs from issues before a production host registers them",
+      "depends_on": ["G-23"],
+      "role": "implementer",
+      "problem": "The reviews of G-23 found all five criteria met and left findings open. A step that is interrupted, or that ends with a defect, while the issue host is silent saves no withdrawal, so the old approval counts again if the authority returns before the next step. An approval binds the record that is stored when it is given, and the answer with the source shows no digest, so the approver cannot say which record was read. A record that is replaced while the issue host confirms a handoff stops only the next one. An allowed removal of a lost record leaves no audit entry. No test stores two texts of one project that share a run or an execution: four deliberate changes that would empty or confuse such a neighbor stayed unnoticed. No test removes a text while the issue host is silent.",
+      "goal": "Save a withdrawal also when a step does not end, let an approver name the exact record that was read, and prove that a removal empties one execution only.",
+      "rationale": "No production host registers issues yet, so no finding has an effect on real text today. Each of them would count from the first registered host on.",
+      "outputs": [
+        "guided.ts",
+        "local-api.ts",
+        "api/contract.ts",
+        "api/operations.ts",
+        "api/README.md",
+        "state/postgres-source-removal.ts",
+        "local-issues.test.ts",
+        "state/postgres-issues.test.ts",
+        "state/postgres.test.ts",
+        "docs/reports.json#/G-26"
+      ],
+      "acceptance": [
+        "Withdraw the authority of an approver while the issue host is silent and interrupt the step before the host answers. Restore the authority and the host. Refuse the next step, exactly like a step that ended. Keep the approval of a run whose authority did not change.",
+        "Return the digest of the captured record with the source. Approve with this digest after the record was replaced under the same version label, and refuse the approval. Accept the approval with the digest of the stored record as the control.",
+        "Replace or remove the record while the issue host confirms a handoff. Send no prompt for this handoff.",
+        "Remove the text of one execution beside a second execution of the same run and beside another run with the same execution ID. Both neighbors keep their text. Repeat the request key for a neighbor and get a conflict. Upgrade two runs that share an execution ID and give each approval the digest of its own record.",
+        "Remove a text while the issue host is silent and after the access to the issue ended. Return the receipt in both cases. Attempt the removal of a lost record and find one audit entry with its result."
+      ],
+      "acceptance_ids": ["G-26:AC-01", "G-26:AC-02", "G-26:AC-03", "G-26:AC-04", "G-26:AC-05"],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and the controlled issue servers of G-08 with synthetic accounts and issues."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The admission of a handoff asks the issue host before it saves a withdrawal, and an interruption between both ends the step without the save.",
+          "source_ref": "guided.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The queries of a removal name project, run and execution. Tests notice only a change of the project.",
+          "source_ref": "state/postgres-source-removal.ts"
+        }
+      ],
+      "assumptions": [
+        "The store can judge the approval before the issue host is asked, without a second question for a run without an issue."
+      ],
+      "unknowns": [],
+      "constraints": [
+        "Keep the answers, the audit entries and the order of the checks of G-23 for every other case.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A retention period or an automatic removal of captured text, which the owner has not decided.",
+        "A removal from backups or from the history of an executor."
+      ],
+      "context_refs": [
+        "guided.ts",
+        "local-api.ts",
+        "state/postgres-source-removal.ts",
+        "api/README.md"
+      ],
+      "review_focus": "Try to use an approval after its authority was withdrawn, and to empty a text that the request did not name.",
+      "verification_refs": [
+        "docs/specs/security.json#/verification/1",
+        "docs/specs/mcp.json#/verification/2"
+      ],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
       "id": "E-13",
       "title": "Harden restricted stages before a production route uses them",
       "depends_on": ["E-09"],

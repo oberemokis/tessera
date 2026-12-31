@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "08bcc81021c5f45571bf9da3a3261cb1d1a9c04dc59a7c42b8cdb38b1477f17f",
+  "contract_sha256": "f29a09b6d7f508d32364e1290e5ed75db3f03de3c62ae855e679b712a058277b",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1545,6 +1545,18 @@
         "G-25:AC-09"
       ],
       "source_depends_on": ["G-24"]
+    },
+    {
+      "id": "G-26",
+      "title": "Correct the remaining review findings on runs from issues before a production host registers them",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-23"],
+      "number": 107,
+      "url": "https://github.com/oberemokis/tessera/issues/107",
+      "parent_id": null,
+      "acceptance_ids": ["G-26:AC-01", "G-26:AC-02", "G-26:AC-03", "G-26:AC-04", "G-26:AC-05"],
+      "source_depends_on": ["G-23"]
     },
     {
       "id": "E-13",

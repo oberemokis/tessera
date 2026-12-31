@@ -166,6 +166,7 @@ those checks on a live installation once access is available.
 - [G-23](https://github.com/oberemokis/tessera/issues/103) Close the review findings on runs from issues before a production host registers them (proposal)
 - [G-24](https://github.com/oberemokis/tessera/issues/104) Close the open findings about approved host writes before the first route is enabled (proposal)
 - [G-25](https://github.com/oberemokis/tessera/issues/106) Correct the remaining review findings about approved host writes before a route is enabled (proposal)
+- [G-26](https://github.com/oberemokis/tessera/issues/107) Correct the remaining review findings on runs from issues before a production host registers them (proposal)
 
 ## H. [Research and evaluation](https://github.com/oberemokis/tessera/milestone/8)
 
