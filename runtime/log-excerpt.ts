@@ -279,14 +279,118 @@ export function redactCredentials(text: string): string {
 }
 
 /**
- * Clean a log and replace the same forms of credentials as `redactCredentials`. It first removes
- * terminal sequences and control characters, because they could split a credential. An unknown form
- * can remain, so the result is still private. It sends no request.
+ * Match a line of a GitLab log: its time, its stream, the mark of a continuation and its text. The
+ * runner writes exactly six digits of a second, so the time of a GitHub log never matches.
+ */
+const gitlabLine = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z ([\da-f]{2}[OE])([ +])(.*)$/su;
+
+/** Receive one line of a GitLab log without its prefix. */
+type StreamLine = {
+  /** Identify the stream of the line, such as the output or the errors of one step. */
+  readonly stream: string;
+
+  /** State whether the line continues the last one of its stream. */
+  readonly isContinuation: boolean;
+
+  /** Receive the text behind the prefix. */
+  readonly text: string;
+};
+
+/** Separate the prefix of GitLab from a line, or return undefined for any other line. */
+function readStreamLine(line: string): StreamLine | undefined {
+  const match = gitlabLine.exec(line);
+
+  if (!match) {
+    return undefined;
+  }
+
+  const [, stream = "", mark, text = ""] = match;
+
+  return {
+    stream,
+    isContinuation: mark === "+",
+    text,
+  };
+}
+
+/** Hold the lines of a log while their continuations are collected. */
+type OpenLines = {
+  /** Hold the parts of every line in the order of the log. */
+  readonly lines: string[][];
+
+  /** Hold the parts of the last line of each stream. */
+  readonly lastOfStream: Map<string, string[]>;
+};
+
+/** Add one written line. It extends the last line of its stream or begins another one. */
+function addLine({ lines, lastOfStream }: OpenLines, line: string) {
+  const streamLine = readStreamLine(line);
+
+  if (!streamLine) {
+    lines.push([line]);
+
+    return;
+  }
+
+  const { stream, isContinuation, text } = streamLine;
+
+  const continued = isContinuation ? lastOfStream.get(stream) : undefined;
+
+  if (continued) {
+    continued.push(text);
+
+    return;
+  }
+
+  const begun = [text];
+
+  lines.push(begun);
+
+  lastOfStream.set(stream, begun);
+}
+
+/** Join the parts of one line. */
+function joinParts(parts: readonly string[]) {
+  return parts.join("");
+}
+
+/**
+ * Remove the prefix of every GitLab line and join a continuation with the last line of its stream,
+ * also across lines of another stream. The runner can split a line at any character, so a credential
+ * can be split there too. Every other line stays as it is.
+ */
+function joinStreams(text: string) {
+  const open: OpenLines = {
+    lines: [],
+    lastOfStream: new Map(),
+  };
+
+  for (const line of text.split("\n")) {
+    addLine(open, line);
+  }
+
+  return open;
+}
+
+/** Clean collected lines and replace the credentials in them. */
+function redactLines(lines: readonly (readonly string[])[]) {
+  const joined = lines.map(joinParts).join("\n");
+
+  return redactCredentials(applyRules(joined, cleaningRules));
+}
+
+/**
+ * Clean a log and replace the same forms of credentials as `redactCredentials`. It first removes the
+ * line prefixes of GitLab, terminal sequences and control characters, because each of them could
+ * split a credential. An unknown form can remain, so the result is still private. It sends no
+ * request.
  * @param text Complete text, because a form that was cut is not recognized.
  * @returns The cleaned text with every recognized credential replaced.
  */
 export function redactLog(text: string): string {
-  return redactCredentials(applyRules(text, cleaningRules));
+  // The prefixes go first, because the runner writes them only behind a line feed. A carriage return
+  // becomes a line feed in the next step, and the text of a job behind it could imitate a prefix.
+  return redactLines(joinStreams(text).lines);
 }
 
 /** Hold the received beginning of a log. */
@@ -332,6 +436,27 @@ function decodeStart({ bytes, isWhole }: LogStart) {
 
   // The dropped line can contain the beginning of a credential that no rule recognizes.
   return isWhole ? text : text.slice(0, findLastEnd(text));
+}
+
+/**
+ * Redact the received beginning of a log. A cut log also loses the last line of every GitLab stream,
+ * because a line that was not received can continue it and hold the rest of a credential.
+ */
+function redactStart(start: LogStart) {
+  const { lines, lastOfStream } = joinStreams(decodeStart(start));
+
+  if (start.isWhole) {
+    return redactLines(lines);
+  }
+
+  const open = new Set(lastOfStream.values());
+
+  /** Keep a line that no later one can continue. */
+  function isClosed(line: string[]) {
+    return !open.has(line);
+  }
+
+  return redactLines(lines.filter(isClosed));
 }
 
 /** Limit the UTF-16 units of one line. */
@@ -549,7 +674,8 @@ function writeLines(lines: readonly string[], chosen: ReadonlySet<number>) {
 /**
  * Keep the lines around the marked errors of a log, or its end when no line is marked. It reads the
  * stream up to the limit and redacts the text before it is cut, so that no cut can split a secret.
- * A longer log is `truncated` with the reason `limit`. A stream that fails rejects the promise with
+ * A longer log is `truncated` with the reason `limit`. It also loses the last line of each GitLab
+ * stream, because its rest may not have been received. A stream that fails rejects the promise with
  * the error of the stream alone. It sends no request, and the caller supplies the open stream.
  * @param stream Unread bytes of one log.
  * @param limits Marker and limits of the excerpt.
@@ -561,7 +687,7 @@ export async function excerptOf(
 ): Promise<Excerpt> {
   const start = await readStart(stream, limits.scanBytes);
 
-  const lines = splitLines(redactLog(decodeStart(start)));
+  const lines = splitLines(redactStart(start));
 
   const text = writeLines(lines, chooseLines(lines, limits));
 

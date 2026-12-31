@@ -1042,6 +1042,206 @@ it.live(
   ),
 );
 
+const streamedText = "Synthetic streamed text\nSecond synthetic line";
+
+/** Let the API serve one text resource. */
+function serveText({ api }: ChangeServers) {
+  api.answer("/evidence", success(streamedText));
+}
+
+/** Read the text resource as a stream. */
+function streamText({ api }: VerifiedRead) {
+  return api.stream(["evidence"], textOf);
+}
+
+it.live(
+  "stream the body of one authorized GET to the reader",
+  onServers(
+    Effect.fn(
+      /** The credential goes to the API, and nothing goes to the storage. */
+      function* streamBody(servers) {
+        serveText(servers);
+
+        const { host, sent } = recorded(servers.host());
+
+        const reading = yield* accepted(readWithLookup(host, lookup(), workOf(streamText)));
+
+        expectEqual(reading.value, streamedText);
+
+        // Four requests verify the target, and one asks for the resource.
+        expectEqual(sent.length, 5);
+
+        expectEqual(sent.at(-1)?.[0], `${servers.api.root}/evidence`);
+
+        expect(servers.api.requests().at(-1)?.headerNames).toContain("authorization");
+
+        expectEqual(servers.storage.requests().length, 0);
+
+        expectReadOnly(servers);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "count a stream as one call",
+  onServers(
+    Effect.fn(
+      /** Five calls suffice for the verification and the stream, and four do not. */
+      function* countStream(servers) {
+        serveText(servers);
+
+        const reading = yield* accepted(
+          readWithLookup(servers.host(), limitedLookup(5), workOf(streamText)),
+        );
+
+        expectEqual(reading.value, streamedText);
+
+        yield* refused(readWithLookup(servers.host(), limitedLookup(4), workOf(streamText)), {
+          reason: "Exhausted",
+        });
+      },
+    ),
+  ),
+);
+
+it.live(
+  "send nothing to the address of a redirected stream",
+  onServers(
+    Effect.fn(
+      /** Only a download follows a redirect, even to a permitted storage. */
+      function* refuseStreamRedirect(servers) {
+        serveText(servers);
+
+        yield* accepted(readWithLookup(servers.host(), lookup(), workOf(streamText)));
+
+        servers.api.answer("/evidence", redirect(storageHost));
+
+        const { host, sent } = recorded(servers.host(), storageHost);
+
+        yield* refused(readWithLookup(host, lookup(), workOf(streamText)), {
+          reason: "Redirected",
+        });
+
+        expectEqual(sent.length, 5);
+
+        expectEqual(sent.at(-1)?.[0], `${servers.api.root}/evidence`);
+
+        expectEqual(servers.storage.requests().length, 0);
+      },
+    ),
+  ),
+);
+
+it.live.each<[string, Answer, string]>([
+  ["a forbidden read", refusal(403), "Refused"],
+  ["a missing resource", refusal(404), "Refused"],
+  ["a rate limit", refusal(429), "RateLimited"],
+  ["a server fault", refusal(500), "Unavailable"],
+])(
+  "fail a stream on %s",
+  /** The first stream succeeds, and the later answer is classified. */
+  function classifyStream([, answer, reason]) {
+    return onServers(
+      Effect.fn(
+        /** A refused answer never passes as text. */
+        function* failStream(servers) {
+          serveText(servers);
+
+          yield* accepted(readWithLookup(servers.host(), lookup(), workOf(streamText)));
+
+          servers.api.answer("/evidence", answer);
+
+          yield* refused(readWithLookup(servers.host(), lookup(), workOf(streamText)), {
+            reason,
+          });
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "report a stream whose reader fails as invalid",
+  onServers(
+    Effect.fn(
+      /** The same resource is accepted by a sound reader. */
+      function* failReader(servers) {
+        serveText(servers);
+
+        yield* accepted(readWithLookup(servers.host(), lookup(), workOf(streamText)));
+
+        /** Reject with a text that quotes the credential. */
+        function rejectStream() {
+          return Promise.reject(Error(tokenMarker));
+        }
+
+        /** Stream with the rejecting reader. */
+        function streamBroken({ api }: VerifiedRead) {
+          return api.stream(["evidence"], rejectStream);
+        }
+
+        yield* refused(readWithLookup(servers.host(), lookup(), workOf(streamBroken)), {
+          reason: "InvalidReport",
+        });
+      },
+    ),
+  ),
+);
+
+it.live(
+  "send no stream request after access ended",
+  onServers(
+    Effect.fn(
+      /** Access is checked before the request, after the target was verified. */
+      function* revokeBeforeStream(servers) {
+        serveText(servers);
+
+        yield* accepted(readWithLookup(servers.host(), lookup(), workOf(streamText)));
+
+        const grant = revocableGrant();
+
+        /** Withdraw the grant, then ask for the stream. */
+        function streamRevoked(verified: VerifiedRead) {
+          grant.revoke();
+
+          return streamText(verified);
+        }
+
+        const { host, sent } = recorded(servers.host());
+
+        yield* refused(readWithLookup(host, grant.request, workOf(streamRevoked)), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual(sent.length, 4);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "deny a stream when access ends during its request",
+  onServers(
+    Effect.fn(
+      /** The first stream succeeds, and the grant ends at the second one. */
+      function* revokeDuringStream(servers) {
+        serveText(servers);
+
+        const grant = revocableGrant();
+
+        servers.api.runStepAt("/evidence", 2, grant.revoke);
+
+        yield* accepted(readWithLookup(servers.host(), grant.request, workOf(streamText)));
+
+        yield* refused(readWithLookup(servers.host(), grant.request, workOf(streamText)), {
+          _tag: "AccessDenied",
+        });
+      },
+    ),
+  ),
+);
+
 it.live.each<[string, Answer]>([
   ["another host", redirect("https://logs.elsewhere.test/stored")],
   ["the suffix inside a host", redirect("https://a.blob.storage.test.elsewhere.test/stored")],

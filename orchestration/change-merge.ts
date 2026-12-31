@@ -529,10 +529,10 @@ function changeId({ change }: MergeRoute) {
   return String(change.number);
 }
 
-/** Aim the inspection at the change. It cannot download, because no decision depends on a log. */
+/** Aim the inspection at the change. It cannot read a log, because no decision depends on one. */
 function inspectedSource({ api, binding, path }: Contact, change: RepositoryChange): VerifiedRead {
   /** Leave a log unread, which the inspection records as missing. */
-  function refuseDownload(): Effect.Effect<never, RepositoryFailure> {
+  function refuseLog(): Effect.Effect<never, RepositoryFailure> {
     return Effect.fail(
       new RepositoryFailure({
         instance: binding.binding.adapter,
@@ -544,7 +544,8 @@ function inspectedSource({ api, binding, path }: Contact, change: RepositoryChan
   return {
     api: {
       get: api.get,
-      download: refuseDownload,
+      download: refuseLog,
+      stream: refuseLog,
     },
     binding: {
       ...binding,

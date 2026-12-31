@@ -451,6 +451,44 @@ describe(
       },
     );
 
+    test.each<string | null>(["41", "101", null])(
+      "refuses a required pipeline job, although a rule names it with the producer %s",
+      /** A rule names an application, and no application answers for a job of a pipeline. */
+      function refuseRequiredJob(producerId) {
+        const withJob = adoptionWith({
+          checks: {
+            candidate: {
+              kind: "head",
+            },
+            checks: [
+              ...adopted.checks.checks,
+              {
+                kind: "job",
+                name: "required",
+                source: "merge_request_event",
+                projectId: "101",
+              },
+            ],
+          },
+        });
+
+        const naming = rulesWith({
+          checks: [
+            ...enforced.checks,
+            {
+              name: "required",
+              producerId,
+            },
+          ],
+        });
+
+        expectValue(
+          [enforcementRefusal(withJob, naming), enforcementRefusal(adopted, naming)],
+          ["rules", undefined],
+        );
+      },
+    );
+
     test(
       "accept rules that ask for more than the decision",
       /** An additional check, approval or method does not weaken anything. */

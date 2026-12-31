@@ -95,10 +95,13 @@ contract and tests in the owning module. A second implementation reuses
 them. If both adapters are in progress, agree on the same fixtures first.
 Provider-specific tasks own the live checks on their installations.
 
-No GitLab installation is available yet. G-05, G-08, G-10 through G-12,
-G-18 and G-19 check their GitLab adapters against controlled fixtures and
-keep those routes disabled. G-20 owns the live observations and the decision
-to enable each route.
+A GitLab installation is now available for reading tests, on a private
+synthetic project. No route with GitLab is enabled, because the adapter stays
+`controlled` until G-20 decides. This includes the
+[pipeline evidence](../runtime/README.md#gitlab-pipeline-evidence) of G-03.
+G-05, G-08, G-10 through G-12, G-18 and G-19 check their GitLab adapters
+against controlled fixtures and keep those routes disabled. G-20 owns the live
+observations and the decision to enable each route.
 
 ## Safety and recovery
 

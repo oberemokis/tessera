@@ -840,6 +840,8 @@ describe("the bytes that an approval of a merge covers", declarePayload);
 function declarePayload() {
   it("write every field in a fixed order with the notices", readPayload);
 
+  it("write every field of a required job, and null for each one that is absent", readJobs);
+
   it.each([
     {
       name: "the API root",
@@ -988,6 +990,63 @@ function readPayload() {
   });
 
   expect(payloadText(payloadTerms)).toBe(expected);
+}
+
+/** Without one of the fields, another job could satisfy an approval that was given earlier. */
+function readJobs() {
+  const terms = withChecks([
+    {
+      kind: "job",
+      name: "required",
+      source: "merge_request_event",
+      projectId: "91",
+      through: [
+        {
+          job: "child",
+        },
+        {
+          job: "deploy",
+          projectId: "92",
+        },
+      ],
+      configPath: "ci/main.yml",
+    },
+    {
+      kind: "job",
+      name: "test",
+      source: "push",
+    },
+  ]);
+
+  const expected = JSON.stringify([
+    {
+      kind: "job",
+      name: "required",
+      source: "merge_request_event",
+      projectId: "91",
+      through: [
+        {
+          job: "child",
+          projectId: null,
+        },
+        {
+          job: "deploy",
+          projectId: "92",
+        },
+      ],
+      configPath: "ci/main.yml",
+    },
+    {
+      kind: "job",
+      name: "test",
+      source: "push",
+      projectId: null,
+      through: null,
+      configPath: null,
+    },
+  ]);
+
+  expect(payloadText(terms)).toContain(`"checks":${expected}`);
 }
 
 const githubStore = routes.github.repository(mergeSite.path);

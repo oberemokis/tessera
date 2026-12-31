@@ -41,6 +41,54 @@ Keep failed attempts: a verified failed check overrides passing retries.
 A skipped check, missing report or failed required read cannot support a
 pass. Only a passing verdict for each required criterion permits completion.
 
+## Required pipeline jobs
+
+A policy of the [change gate](change-gate.ts) can require a job of a GitLab
+pipeline. The [job rules](pipeline-gate.ts) judge only evidence that was
+already read. [GitLab pipeline evidence](../runtime/README.md#gitlab-pipeline-evidence)
+describes how it is collected, its limits and why a part can be incomplete.
+No route with GitLab is enabled yet.
+
+This requirement accepts the job `test` in the pipeline that the trigger job
+`backend` started:
+
+```json
+{
+  "kind": "job",
+  "name": "test",
+  "source": "merge_request_event",
+  "through": [{ "job": "backend" }]
+}
+```
+
+- `source` names what must have started the first pipeline. `projectId`
+  names its project, which is the target repository by default. Name the
+  fork there if its pipelines count.
+- `through` lists one or two trigger jobs. Each started pipeline must run in
+  the project of the one before unless the step names another `projectId`.
+  Within one project it must also run for the same commit. Without `through`
+  the first pipeline must contain the job itself.
+- `configPath` names the file that defines the pipeline, `.gitlab-ci.yml` by
+  default. A change that touches this file is reported even beside a green
+  job, because the job then judges its own definition.
+
+Only the newest pipeline of the judged commit, the project and the source
+counts, and in it only the newest attempt of the job. A green pipeline does
+not replace a missing job, and an older success does not hide a later
+failure. A required job must succeed even if it sets `allow_failure`.
+
+A job that does not exist is reported as `missing`, or as `pending` while its
+pipeline still runs. Evidence that was not read completely, or whose newest
+item is unclear, is reported as `incompleteCoverage`. A pipeline of another
+commit, project or source has a reason of its own. None of them passes.
+
+Two caveats can accompany a pass:
+
+- `workflowUnverified` accompanies every judged job. A variable or an
+  included file can change what the job does without a finding.
+- `testedCommitUnknown` is added when a trigger job led to another project.
+  The commit of that project does not show which change was tested.
+
 ## Merge decisions
 
 [decideMerge](merge-decision.ts) decides whether a change may be merged as it

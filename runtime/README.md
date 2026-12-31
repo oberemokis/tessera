@@ -178,6 +178,89 @@ with another wire format. It shows that the contract does not depend on GitHub, 
 certifies no other host. [Controlled merges](../orchestration/README.md#controlled-merges)
 describes when a request is sent.
 
+## GitLab pipeline evidence
+
+[inspectPipelines](pipeline-collection.ts) collects the evidence about one merge
+request and its pipelines. It returns the same record as
+[inspectChange](change-inspection.ts), which reads a change on GitHub.
+[Required pipeline jobs](../evaluation/README.md#required-pipeline-jobs) describes how a
+policy judges this record.
+
+```ts
+const reading = yield* inspectPipelines(host, gitlabPipelines(instance), request, {
+  projects: ["555"],
+});
+```
+
+[gitlabPipelines](gitlab-pipelines.ts) translates the wire format of GitLab. The lowest
+supported release is GitLab 19.2, because the collection needs the list `trigger_jobs`.
+The adapter is `controlled`, so no route with GitLab is enabled. All requests are reads.
+
+### What a collection reads
+
+- The merge request, its newest version and the tip of its target branch.
+- The changed files. A file whose changed lines GitLab withholds has no line counts.
+- The pipelines of the merge request. For those of the newest commit it also reads the
+  jobs and the trigger jobs, each with every attempt.
+- The pipelines that these trigger jobs started, up to two levels deep. It asks only the
+  target project, the source project and the projects that you list in `projects`.
+- The logs of failed jobs, each as a redacted excerpt.
+
+Before it reads the logs, it looks at everything except the files again. If something
+moved, it discards the whole attempt and collects once more, provided that at most 40
+seconds passed and no rate limit is known. It never joins items of two attempts.
+
+`superseded` marks an attempt that a later one of the same name replaced. The highest ID
+is the latest attempt, whatever the order of the list. If the list is incomplete,
+`superseded` is `null` for every job, because the latest attempt can be missing.
+
+### What a collection leaves out
+
+- `checks`, `statuses`, `runs` and the top-level `jobs` are `unavailable`. The jobs of
+  GitLab stand below their pipeline. Reviews, threads and comments are absent.
+- A pipeline of another commit is listed, but its `jobs` and `triggers` are
+  `unavailable`.
+- A started pipeline in a project that you did not permit is not asked for. It stays
+  visible in `downstream` of its trigger job.
+- `mergeSha` is always `null`.
+
+### Limits of a collection
+
+| Part | Limit |
+| --- | --- |
+| Changed files | 50 pages, 20 files requested on each |
+| Pipelines of the merge request | 3 pages, 100 requested on each |
+| Pipelines of the newest commit whose jobs are read | 10, the highest IDs first |
+| All pipelines whose jobs are read | 20 |
+| Jobs of one pipeline | 5 pages, 100 requested on each |
+| Trigger jobs of one pipeline | 2 pages, 100 requested on each |
+| Logs | 5 jobs, those that count before superseded ones. No log is started later than 50 seconds after the start. |
+| One log | The first 10 MiB are searched |
+
+### Why a part is incomplete
+
+A list that was read completely is `complete`, even if it is empty. Any other part names
+its reason. If a later page fails, the part is `truncated` and keeps the items before it.
+
+| Reason | Meaning |
+| --- | --- |
+| `refused` | GitLab refused the request. Without any item the part is `forbidden`. |
+| `rateLimited` | GitLab limits the requests. Nothing more is sent after that. |
+| `changed` | The part moved, and a second attempt was not possible or moved too. Its items are dropped. |
+| `invalid` | An answer has another form, names another pipeline or has an unknown state. |
+| `limit` | A limit above left something out, also a permitted pipeline below the second level, or GitLab cut its own list of files. |
+| `count` | An item came twice, or the number of items differs from the count of GitLab. |
+| No reason | The request failed in another way, the part was not asked for, or GitLab gave no count of the files. |
+
+The whole call fails if the merge request cannot be read, if access ends during the
+collection or if another project stands behind the target or the source.
+
+### Collect again before a merge
+
+One collection can still miss a job that is retried after the second look. A pass
+therefore holds only for the time in `comparedAt`. Collect and judge again directly
+before a merge.
+
 ## OpenCode service
 
 [openCodeStore](operations.ts) owns the operation table. Run its `migrate` after

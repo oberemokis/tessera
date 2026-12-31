@@ -483,6 +483,117 @@ function expectLines(excerpt: Excerpt, lines: readonly string[]) {
   expectEqual([excerpt.coverage, linesOf(excerpt)], ["complete", lines]);
 }
 
+/**
+ * Write one line of a GitLab job log behind its time and its stream. The stream ends with a space,
+ * or with a plus sign if the line continues the last one of the same stream.
+ */
+function prefixed(stream: string, text: string) {
+  return `2026-12-31T10:49:03.542551Z ${stream}${text}`;
+}
+
+it.each<[string, readonly string[], string]>([
+  ["a line of the output", [prefixed("01O ", "required check")], "required check"],
+  ["a line of the error stream", [prefixed("01E ", "required check")], "required check"],
+  [
+    "a line with a terminal sequence",
+    [prefixed("00O ", `${escape}[0Krequired check`)],
+    "required check",
+  ],
+  [
+    "a continued line",
+    [prefixed("01O ", "required check"), prefixed("01O+", " and its rest")],
+    "required check and its rest",
+  ],
+  [
+    "a line that continues past the other stream",
+    [
+      prefixed("01O ", "required check"),
+      prefixed("01E ", "a line of the other stream"),
+      prefixed("01O+", " and its rest"),
+    ],
+    "required check and its rest\na line of the other stream",
+  ],
+  [
+    "a continuation without a line of its stream",
+    [prefixed("01O ", "required check"), prefixed("01E+", "orphan rest")],
+    "required check\norphan rest",
+  ],
+])(
+  "remove the GitLab prefix of %s",
+  /** Only the text of the job stays. */
+  function removePrefix(_name, lines, expected) {
+    const text = lines.join("\n");
+
+    const redactedLog = redactLog(text);
+
+    expectEqual(redactedLog, expected);
+  },
+);
+
+it.each<[string, string]>([
+  ["a time and a number without a stream", "2026-12-31T10:49:03.542551Z 01 required check"],
+  ["a time and another stream letter", "2026-12-31T10:49:03.542551Z 01X required check"],
+  ["a time of a GitHub log", "2026-12-31T10:49:03.5425510Z required check"],
+])(
+  "keep every character of %s",
+  /** Only the prefix of GitLab is removed. */
+  function keepSimilarText(_name, text) {
+    expectEqual(redactLog(text), text);
+  },
+);
+
+it.each<[string, readonly string[], readonly string[]]>([
+  ["directly", [], []],
+  ["past the other stream", [prefixed("01E ", "warning")], ["warning"]],
+])(
+  "redact a token that a GitLab log continues %s",
+  /** The parts are joined before the token is looked for. */
+  async function redactContinued(_name, between, keptBetween) {
+    const head = ["ghp", "A".repeat(10)].join("_");
+
+    const tail = "B".repeat(26);
+
+    const text = [
+      prefixed("01O ", `with ${head}`),
+      ...between,
+      prefixed("01O+", `${tail} now`),
+    ].join("\n");
+
+    const form: Form = {
+      name: "a continued token",
+      text,
+      secrets: [head, tail],
+      kept: ["with", "now", ...keptBetween],
+    };
+
+    const excerpt = await excerptOfText(text);
+
+    expectRedacted(redactLog(text), form);
+
+    expectRedacted(excerpt.text, form);
+  },
+);
+
+it(
+  "select the lines before the failure line of a GitLab log",
+  /** The excerpt holds the text of the lines without their prefixes. */
+  async function selectBeforeMarker() {
+    const text = [
+      prefixed("01O ", "one"),
+      prefixed("01O ", "two"),
+      prefixed("01O ", "three"),
+      prefixed("00O ", "ERROR: Job failed: exit code 1"),
+    ].join("\n");
+
+    const excerpt = await excerptOfText(text, {
+      marker: "ERROR: Job failed",
+      lines: 3,
+    });
+
+    expectLines(excerpt, ["two", "three", "ERROR: Job failed: exit code 1"]);
+  },
+);
+
 it.each<[string, readonly string[], number]>([
   ["between chunks", ["line 1\nline 2\n", "line 3 par", "tial\nline 4\n"], 24],
   ["within a chunk", ["line 1\nline 2\nline 3 partial\nline 4\n"], 17],
@@ -508,6 +619,36 @@ it.each<[string, readonly string[], number]>([
     expectCut(truncated, ["line 1", "line 2"]);
 
     expectEqual([whole.wasCanceled(), cut.wasCanceled()], [false, true]);
+  },
+);
+
+it.each<[string, readonly string[], readonly string[]]>([
+  ["directly", [], ["one", "two"]],
+  ["past another stream", [prefixed("01E ", "warning")], ["one", "two", "three"]],
+])(
+  "leave out the last line of each stream if a GitLab log is cut before a line continues %s",
+  /** The rest of a token can stand in a line that was not received, so its beginning goes too. */
+  async function dropOpenLines(_name, between, kept) {
+    const head = ["ghp", "A".repeat(10)].join("_");
+
+    const received = [
+      prefixed("01O ", "one"),
+      prefixed("01E ", "two"),
+      prefixed("01E ", "three"),
+      prefixed("01O ", `with ${head}`),
+      ...between,
+      "",
+    ].join("\n");
+
+    const text = [received, prefixed("01O+", "B".repeat(26)), "\n"].join("");
+
+    const excerpt = await excerptOfText(text, {
+      scanBytes: encoded(received).byteLength + 40,
+    });
+
+    expectAbsent(excerpt, head);
+
+    expectCut(excerpt, kept);
   },
 );
 

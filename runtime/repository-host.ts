@@ -155,6 +155,17 @@ export type EvidenceApi = RepositoryApi & {
     segments: readonly string[],
     read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
   ) => Effect.Effect<A, ReadRefusal>;
+
+  /**
+   * Read a body that the API sends itself, such as the log of a job. The one request carries the
+   * credential and counts as one call. A redirect is refused, and nothing is sent to its address. A
+   * reader that fails makes the report invalid. Access is checked again before the result is
+   * returned.
+   */
+  readonly stream: <A>(
+    segments: readonly string[],
+    read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
+  ) => Effect.Effect<A, ReadRefusal>;
 };
 
 /** Describe where the credential goes. This is static data and never contains the token. */
@@ -946,6 +957,16 @@ async function receiveFile<A>(
   return Promise.resolve(response.body).then(read).then(acceptFile, refuseFile);
 }
 
+/** Build the step that hands the body of a successful answer to one reader. */
+function fileReceiver<A>(read: (stream: ReadableStream<Uint8Array>) => Promise<A>) {
+  /** Hand the answer to this reader. */
+  function receive(response: Response) {
+    return receiveFile(response, read);
+  }
+
+  return receive;
+}
+
 /** Detect an address with a user or a password. */
 function hasUserInfo({ username, password }: URL) {
   return username !== "" || password !== "";
@@ -1275,15 +1296,24 @@ function connect(connection: Connection): Session {
 
     const storage = yield* Effect.fromResult(storageAddress(connection, location));
 
-    /** Hand the stored file to the reader of this download. */
-    function receive(response: Response) {
-      return receiveFile(response, read);
-    }
-
     return yield* send({
       address: storage,
       options: storageRequest,
-      receive,
+      receive: fileReceiver(read),
+    });
+  });
+
+  /** Read a body that the API sends itself. A redirect is refused instead of followed. */
+  const stream = Effect.fn(function* <A>(
+    segments: readonly string[],
+    read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
+  ) {
+    const address = yield* Effect.fromResult(resourceAddress(instance, segments));
+
+    return yield* send({
+      address,
+      options: authorized,
+      receive: fileReceiver(read),
     });
   });
 
@@ -1337,6 +1367,7 @@ function connect(connection: Connection): Session {
     api: {
       get,
       download,
+      stream,
     },
     write,
     requireAccess,

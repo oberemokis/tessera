@@ -1,6 +1,7 @@
 import type { Effect } from "effect";
 import type { RequiredCheck } from "../evaluation/change-gate.ts";
 import type { MergeCandidate } from "../evaluation/merge-decision.ts";
+import type { RequiredJob } from "../evaluation/pipeline-gate.ts";
 import type { TargetRules } from "../policies/change-merge.ts";
 import type { ReadRefusal, RepositoryApi, WriteRequest } from "./repository-host.ts";
 
@@ -232,7 +233,33 @@ function workflowFields({ workflow }: RequiredCheckRun) {
   };
 }
 
-/** Write one required check in the fixed order of its keys. The two kinds have different keys. */
+/** Receive one trigger job on the way to a required job. */
+type RequiredStep = NonNullable<RequiredJob["through"]>[number];
+
+/** Write one trigger job in the fixed order of its keys, with null for an undeclared project. */
+function stepFields({ job, projectId }: RequiredStep) {
+  return {
+    job,
+    projectId: projectId ?? null,
+  };
+}
+
+/**
+ * Write a required job in the fixed order of its keys. A field that is not declared is null, so the
+ * approved bytes say that a default applies.
+ */
+function jobFields({ kind, name, source, projectId, through, configPath }: RequiredJob) {
+  return {
+    kind,
+    name,
+    source,
+    projectId: projectId ?? null,
+    through: through?.map(stepFields) ?? null,
+    configPath: configPath ?? null,
+  };
+}
+
+/** Write one required check in the fixed order of its keys. Every kind has different keys. */
 function checkFields(check: RequiredCheck) {
   if (check.kind === "status") {
     return {
@@ -240,6 +267,10 @@ function checkFields(check: RequiredCheck) {
       context: check.context,
       creatorId: check.creatorId,
     };
+  }
+
+  if (check.kind === "job") {
+    return jobFields(check);
   }
 
   return {

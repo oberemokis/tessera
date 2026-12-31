@@ -7,14 +7,20 @@ import type {
   CommitStatus,
   Job,
   Run,
-  Section,
 } from "../runtime/change-inspection.ts";
 import type { CheckStatus } from "./evidence.ts";
+import {
+  filesAt,
+  isComplete,
+  judgeJob,
+  RequiredJob,
+  text,
+  workProblem,
+  type Cited,
+  type JobFinding,
+} from "./pipeline-gate.ts";
 import { judgeRunOrigin, type OriginProblem } from "./run-origin.ts";
 import { compareWorkflowFile } from "./workflow-identity.ts";
-
-/** Supply text containing at least one character other than whitespace. */
-const text = S.String.check(S.isPattern(/\S/u));
 
 /** Supply a complete commit identifier in lowercase, as SHA-1 or SHA-256. */
 export const Revision = S.String.check(S.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u));
@@ -72,6 +78,9 @@ export const RequiredCheck = S.Union([
 
   /** Require a commit status. */
   RequiredStatus,
+
+  /** Require a job of a pipeline. */
+  RequiredJob,
 ]);
 
 /** Receive one required check. */
@@ -118,30 +127,41 @@ export type GateReason = {
   /** Receive a stable category of the finding. */
   readonly code:
     /**
-     * No result exists for the required check, or a completed run ended without it. Without a check
-     * the policy requires nothing, so nothing could prove the candidate.
+     * No result exists for the required check, or a completed run or pipeline ended without it. A
+     * successful trigger job that started no pipeline counts as such an end too. Without a check the
+     * policy requires nothing, so nothing could prove the candidate.
      */
     | "missing"
-    /** The result belongs to another revision. */
+    /** The result or the pipeline that must contain it belongs to another revision. */
     | "wrongRevision"
-    /** Another app or account reported a result under the required name. */
+    /**
+     * Another app or account reported a result under the required name, or the pipeline belongs to
+     * another project than the required one.
+     */
     | "wrongProducer"
-    /** The check has not completed, or a run that has not completed still lacks it. */
+    /** The check has not completed, or a run or pipeline that has not completed still lacks it. */
     | "pending"
     /** The check completed without a success or a failure, for example because it was skipped. */
     | "notSucceeded"
-    /** The check failed. */
+    /** The check failed. For a job this also counts if its pipeline may pass without it. */
     | "failed"
-    /** The inspection lacks a part that could contain another result. */
+    /**
+     * The inspection lacks a part that could contain another result, or the identifiers of
+     * pipelines or jobs do not tell which one is the newest.
+     */
     | "incompleteCoverage"
     /** The inspection does not name the selected revision. */
     | "candidateUnresolved"
     /**
      * Another workflow file or event produced the check, a workflow run did although the
-     * requirement declares none, or the check of a declared workflow names no run.
+     * requirement declares none, or the check of a declared workflow names no run. For a job
+     * something else than the declared source started the pipeline.
      */
     | "wrongWorkflow"
-    /** The change edits, adds, renames or deletes the required workflow file. */
+    /**
+     * The change edits, adds, renames or deletes the required workflow file or the file that defines
+     * the pipeline of a required job.
+     */
     | "workflowChanged"
     /**
      * Two commits of the candidate contain different versions of the required workflow file. The
@@ -170,14 +190,16 @@ export type GateCaveat =
    * A counted check comes from a run that is not known to have tested the listed commit, or that
    * does not say so. Such a run usually tests a merge of the head with its target, and the host does
    * not report which one. For a change a run that says so also needs a proven origin, or the result
-   * has a finding. An earlier tip of the same target stays possible.
+   * has a finding. An earlier tip of the same target stays possible. A counted job has this limit if
+   * a trigger job led to a pipeline of another project, whose commit does not show what was tested.
    */
   | "testedCommitUnknown"
   /**
    * A counted check belongs to a declared workflow, but the inspection does not prove that the
    * workflow file is the same at the head, the target tip and the prepared merge. A file was not
    * read, no commit contains it, the target tip is unknown, or the versions differ, which is a
-   * finding too.
+   * finding too. Every counted job has this limit, because included files and project settings can
+   * change it and are not read.
    */
   | "workflowUnverified"
   /**
@@ -213,12 +235,6 @@ type RequiredCheckRun = typeof RequiredCheckRun.Type;
 
 /** Receive a required commit status. */
 type RequiredStatus = typeof RequiredStatus.Type;
-
-/** Receive any item that names its source. */
-type Cited = {
-  /** Receive the source of the item. */
-  readonly citation: Citation;
-};
 
 /** Pair the category of a miss with the results that explain it. */
 type NearMiss = {
@@ -319,11 +335,6 @@ function creationOf({ createdAt }: CommitStatus) {
 /** Keep the statuses that were created last. */
 function newestStatuses(statuses: readonly CommitStatus[]) {
   return newestItems(statuses, creationOf);
-}
-
-/** Detect a part whose items were all read. */
-function isComplete({ coverage }: Section<unknown>) {
-  return coverage === "complete";
 }
 
 /** Require the whole list of files for a declared workflow, whose file could be among them. */
@@ -731,24 +742,6 @@ function reportOrigins(
   return reasons;
 }
 
-/** Detect a conclusion that proves a problem. The others only fail to prove a success. */
-function provesProblem(conclusion: Check["conclusion"]) {
-  return conclusion === "failure" || conclusion === "timedOut";
-}
-
-/** Classify a counted check, or return nothing for a success. */
-function checkProblem({ status, conclusion }: Check) {
-  if (status !== "completed") {
-    return "pending";
-  }
-
-  if (conclusion === "success") {
-    return undefined;
-  }
-
-  return provesProblem(conclusion) ? "failed" : "notSucceeded";
-}
-
 /** Find the job behind a successful check that completed without a success. */
 function contradictingJob({ jobs }: ChangeInspection, check: Check) {
   /** Detect such a job. A check and its job share their identifier. */
@@ -785,7 +778,7 @@ function explainCheck(
   required: RequiredCheckRun,
   check: Check,
 ): GateReason | undefined {
-  const code = checkProblem(check);
+  const code = workProblem(check);
 
   return code ? citedReason(code, required, check) : explainSuccess(inspection, required, check);
 }
@@ -809,14 +802,9 @@ function reportChecks(
   return reasons;
 }
 
-/** Detect a file that is now or was before at the path. */
-function touchesPath({ path, previousPath }: ChangedFile, required: string) {
-  return path === required || previousPath === required;
-}
-
 /** Report every change of the required workflow file, because its checks then judge themselves. */
 function reportWorkflowEdits(
-  { files }: ChangeInspection,
+  inspection: ChangeInspection,
   required: RequiredCheckRun,
 ): readonly GateReason[] {
   const { workflow } = required;
@@ -825,19 +813,12 @@ function reportWorkflowEdits(
     return [];
   }
 
-  if (!files) {
-    return [];
+  /** Report one change of the file. */
+  function reportEdit(file: ChangedFile) {
+    return citedReason("workflowChanged", required, file);
   }
 
-  const reasons: GateReason[] = [];
-
-  for (const file of files.items) {
-    if (touchesPath(file, workflow.path)) {
-      reasons.push(citedReason("workflowChanged", required, file));
-    }
-  }
-
-  return reasons;
+  return filesAt(inspection, workflow.path).map(reportEdit);
 }
 
 /**
@@ -1093,6 +1074,28 @@ function judgeStatus(
   };
 }
 
+/** Judge one required job of a pipeline for the commit. */
+function judgePipelineJob(
+  inspection: ChangeInspection,
+  sha: string,
+  required: RequiredJob,
+): Judgement {
+  const { findings, caveats } = judgeJob(inspection, sha, required);
+
+  /** Add the required check to one finding. */
+  function toReason(finding: JobFinding): GateReason {
+    return {
+      ...finding,
+      check: required,
+    };
+  }
+
+  return {
+    reasons: findings.map(toReason),
+    caveats,
+  };
+}
+
 /** Judge every required check in the order of the policy. */
 function judgeRequirements(
   inspection: ChangeInspection,
@@ -1101,6 +1104,10 @@ function judgeRequirements(
 ): readonly Judgement[] {
   /** Judge one requirement by its kind. */
   function judge(required: RequiredCheck) {
+    if (required.kind === "job") {
+      return judgePipelineJob(inspection, sha, required);
+    }
+
     return required.kind === "check"
       ? judgeCheckRun(inspection, sha, required)
       : judgeStatus(inspection, sha, required);
@@ -1216,12 +1223,12 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
 
 /**
  * Judge whether the inspected evidence satisfies the policy, without any request of its own. It
- * reads the candidate, the files, the checks, the commit statuses, the runs, the jobs, the workflow
- * files and the origin of the change, but never the text of a job log, a review or a comment. It
- * passes only if every required check succeeded for the exact revision and from the declared
- * producer. Missing, incomplete or contradictory evidence returns `inconclusive` with its reason,
- * never a pass, and so does a policy without checks. A change whose target branch is unknown
- * returns `candidateUnresolved` before any check or status is judged.
+ * reads the candidate, the files, the checks, the commit statuses, the runs, the jobs, the
+ * pipelines, the workflow files and the origin of the change, but never the text of a job log, a
+ * review or a comment. It passes only if every required check succeeded for the exact revision and
+ * from the declared producer. Missing, incomplete or contradictory evidence returns `inconclusive`
+ * with its reason, never a pass, and so does a policy without checks. A change whose target branch
+ * is unknown returns `candidateUnresolved` before any requirement is judged.
  *
  * A required check run needs complete checks, runs and jobs. With a declared workflow it also needs
  * complete files, unless the inspection has none. A check that a workflow run produced counts only
@@ -1237,6 +1244,13 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
  * change and to its present target. Its origin is a finding otherwise. A run of another change or an
  * earlier target is ignored with its checks if a run without such a finding supplies the check. A
  * run of unknown origin is never ignored. Such a check always carries `testedCommitUnknown`.
+ *
+ * A required job needs complete pipelines and, unless the inspection has none, complete files. Only
+ * the newest pipeline of the declared project and source counts, and in it only the newest attempt
+ * of the job. The requirement can lead through trigger jobs to a started pipeline, which then must
+ * contain the job. A change of the file that defines the pipeline is a finding. A counted job always
+ * carries `workflowUnverified`, and also `testedCommitUnknown` once a trigger job led to another
+ * project.
  *
  * A counted status carries `producerUnproven` unless the policy promises an exclusive account and
  * the host does not show that producers share it. No caveat changes the status.

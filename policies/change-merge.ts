@@ -179,8 +179,9 @@ export function adoptionFor(
 
 /** Detect a required check that the host requires too, from the same application. */
 function isCheckEnforced(required: RequiredCheck, enforced: readonly EnforcedCheck[]) {
-  // A rule names an application and never the account of a status. Equal IDs would prove nothing.
-  if (required.kind === "status") {
+  // A rule names an application, and never the account of a status or the source of a job. Equal IDs
+  // or names would prove nothing.
+  if (required.kind !== "check") {
     return false;
   }
 

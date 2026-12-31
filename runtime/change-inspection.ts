@@ -116,7 +116,11 @@ export const Citation = S.Struct({
   /** Name the installation that reported the item. */
   instance: text,
 
-  /** Identify the repository that was asked. For a fork this is still the target. */
+  /**
+   * Identify the repository that was asked. For a fork this is still the target. For a pipeline, its
+   * jobs and its trigger jobs it names the project that was asked, because GitLab keeps them in the
+   * project that ran them.
+   */
   repositoryId: text,
 
   /** Name the type of the item. An identifier is unique only within its type. */
@@ -137,6 +141,10 @@ export const Citation = S.Struct({
     "run",
     /** The item is one job of one attempt. */
     "job",
+    /** The item is a pipeline. */
+    "pipeline",
+    /** The item is a job that starts another pipeline. */
+    "triggerJob",
   ]),
 
   /** Supply the identifier that the host gave the item. */
@@ -233,11 +241,14 @@ export const ChangedFile = S.Struct({
     "other",
   ]),
 
-  /** Count the added lines. */
-  additions: count,
+  /**
+   * Count the added lines. A host leaves the count out when it withholds the diff of a large or
+   * collapsed file.
+   */
+  additions: S.optionalKey(count),
 
-  /** Count the removed lines. */
-  deletions: count,
+  /** Count the removed lines. It is left out in the same case as the added ones. */
+  deletions: S.optionalKey(count),
 });
 
 /** Receive one changed file. */
@@ -554,6 +565,131 @@ export const Job = S.Struct({
 /** Receive one job. */
 export type Job = typeof Job.Type;
 
+/** Address a pipeline that a trigger job started. */
+export const PipelineLink = S.Struct({
+  /** Identify the project that runs the pipeline. */
+  projectId: text,
+
+  /** Identify the pipeline. */
+  pipelineId: text,
+
+  /** Record the commit that the pipeline runs for. */
+  sha: Revision,
+});
+
+/** Receive the address of a started pipeline. */
+export type PipelineLink = typeof PipelineLink.Type;
+
+/** Describe the fields that an ordinary job of a pipeline shares with a trigger job. */
+const pipelineJobFields = {
+  /** Point to the job. Every attempt gives it another identifier. */
+  citation: Citation,
+
+  /** Supply the name of the job. Every attempt keeps it. */
+  name: text,
+
+  /** Supply the name of the stage that the job belongs to. */
+  stage: text,
+
+  /** Record the progress. */
+  status: Progress,
+
+  /** Record the conclusion, or null before the job completed. */
+  conclusion: S.NullOr(Conclusion),
+
+  /**
+   * State whether the host counts the pipeline as passed without this job. That changes nothing for
+   * a required job.
+   */
+  allowFailure: S.Boolean,
+
+  /**
+   * State whether a later attempt of the same name exists in this pipeline, or null when the list of
+   * jobs is incomplete.
+   */
+  superseded: S.NullOr(S.Boolean),
+
+  /** Name the reason of a failure in the words of the host. Omit it when the host names none. */
+  failureReason: S.optionalKey(text),
+
+  /** Supply the address of the job at its host. Omit it when the host names none. */
+  link: S.optionalKey(text),
+};
+
+/** Record one job of a pipeline. An earlier attempt stays beside the later one. */
+export const PipelineJob = S.Struct({
+  ...pipelineJobFields,
+
+  /** Quote the log of a failed job. Omit it for any other job and beyond the limit of logs. */
+  excerpt: S.optionalKey(Excerpt),
+});
+
+/** Receive one job of a pipeline. */
+export type PipelineJob = typeof PipelineJob.Type;
+
+/** Record one job that starts another pipeline. It has no log of its own. */
+export const TriggerJob = S.Struct({
+  ...pipelineJobFields,
+
+  /** Address the started pipeline, or null when the job started none. */
+  downstream: S.NullOr(PipelineLink),
+});
+
+/** Receive one job that starts another pipeline. */
+export type TriggerJob = typeof TriggerJob.Type;
+
+/** Record one pipeline with the jobs of every attempt. */
+export const Pipeline = S.Struct({
+  /** Point to the pipeline. */
+  citation: Citation,
+
+  /** Identify the project that ran the pipeline. */
+  projectId: text,
+
+  /** Record the commit that the pipeline ran for. For a prepared merge this is the merge itself. */
+  sha: Revision,
+
+  /** Name the branch, the tag or the other reference that the pipeline ran for. */
+  ref: text,
+
+  /** Name what started the pipeline, in the words of the host. */
+  source: text,
+
+  /** Name what the pipeline tested. */
+  kind: S.Literals([
+    /** The pipeline ran for a branch, whether or not a change exists for it. */
+    "branch",
+    /** The pipeline ran for the head of a change. */
+    "mergeRequest",
+    /** The pipeline ran for a merge of the change with its target. */
+    "mergedResult",
+    /** The pipeline ran for a merge that also contains the changes ahead of it in a merge train. */
+    "mergeTrain",
+    /** A trigger job of another pipeline started the pipeline. */
+    "downstream",
+    /** The host reports something that this record does not distinguish. */
+    "other",
+  ]),
+
+  /** Record the progress. */
+  status: Progress,
+
+  /** Record the conclusion, or null before the pipeline completed. */
+  conclusion: S.NullOr(Conclusion),
+
+  /** Record the jobs of every attempt, except for the trigger jobs. */
+  jobs: sectionOf(PipelineJob),
+
+  /** Record the trigger jobs of every attempt. */
+  triggers: sectionOf(TriggerJob),
+
+  /** Supply the address of the pipeline at its host. Omit it when the host names none. */
+  link: S.optionalKey(text),
+});
+
+/** Receive one pipeline. */
+export type Pipeline = typeof Pipeline.Type;
+
 /** Record the content of one workflow file at one commit of the candidate. */
 export const WorkflowFile = S.Struct({
   /** Supply the path of the workflow file. */
@@ -627,6 +763,12 @@ export const ChangeInspection = S.Struct({
 
   /** Record the jobs of every attempt. */
   jobs: sectionOf(Job),
+
+  /**
+   * Record the pipelines of the change and every downstream pipeline that was followed from them.
+   * Omit the part for a host without pipelines.
+   */
+  pipelines: S.optionalKey(sectionOf(Pipeline)),
 
   /**
    * Record the workflow files at the commits of the candidate. Without this part nobody compared
@@ -881,8 +1023,12 @@ const attemptLimit = 50;
 /** Decode a requested revision. */
 const decodeRevision = S.decodeUnknownResult(Revision);
 
-/** Detect a reference that names a change. A link to any other page is refused by the lookup. */
-function namesChange(reference: RepositoryReference) {
+/**
+ * Detect a reference that names a change. A link to any other page is refused by the lookup.
+ * @param reference Untrusted reference of a request.
+ * @returns Whether the reference can only concern a change.
+ */
+export function namesChange(reference: RepositoryReference) {
   if (reference.kind === "link") {
     return true;
   }
@@ -913,13 +1059,13 @@ function checkRequest({
 }
 
 /** Describe a part whose items do not match the count of the host. */
-const miscounted: Extent = {
+export const miscounted: Extent = {
   coverage: "truncated",
   reason: "count",
 };
 
 /** Replace a part whose items could belong to two states. */
-const discarded: Section<never> = {
+export const discarded: Section<never> = {
   coverage: "unavailable",
   reason: "changed",
   items: [],
@@ -956,8 +1102,12 @@ type LimitedSource = {
   readonly knownLimit: () => KnownLimit;
 };
 
-/** Answer every read after a rate limit with that limit, so that the host receives no more. */
-function stopAfterRateLimit(verified: VerifiedRead): LimitedSource {
+/**
+ * Answer every read after a rate limit with that limit, so that the host receives no more.
+ * @param verified Verified target with its API.
+ * @returns The same target with guarded reads, and a look at the limit that ended them.
+ */
+export function stopAfterRateLimit(verified: VerifiedRead): LimitedSource {
   let limit: KnownLimit = null;
 
   /** Read the remembered limit. */
@@ -1001,11 +1151,20 @@ function stopAfterRateLimit(verified: VerifiedRead): LimitedSource {
     return guard(verified.api.download(segments, read));
   }
 
+  /** Read one body that the API sends itself. */
+  function stream<A>(
+    segments: readonly string[],
+    read: (body: ReadableStream<Uint8Array>) => Promise<A>,
+  ) {
+    return guard(verified.api.stream(segments, read));
+  }
+
   const source: VerifiedRead = {
     ...verified,
     api: {
       get,
       download,
+      stream,
     },
   };
 
@@ -1031,6 +1190,9 @@ type Evidence = {
 
   /** Receive the state of a commit status. */
   readonly state?: CommitStatus["state"];
+
+  /** Receive the pipeline that a trigger job started. */
+  readonly downstream?: TriggerJob["downstream"];
 };
 
 /** Describe one kind of list. All lists are read alike and differ only in these values. */
@@ -1049,7 +1211,7 @@ type HostList<Subject, T> = {
 };
 
 /** Receive the result of reading one part. */
-type Reading<T> = {
+export type Reading<T> = {
   /** Receive the items and their coverage. */
   readonly section: Section<T>;
 
@@ -1146,8 +1308,13 @@ const readList = Effect.fn(function* <Subject, T extends Evidence>(
   return finish(limited);
 });
 
-/** Read the lists of every subject one after another and join them to one part. */
-const readLists = Effect.fn(function* <Subject, T extends Evidence>(
+/**
+ * Read the lists of every subject one after another and join them to one part.
+ * @param source Target with its API.
+ * @param list Read of one page, its limit of pages and the subjects.
+ * @returns The items with their coverage, and the first failure of the host.
+ */
+export const readLists = Effect.fn(function* <Subject, T extends Evidence>(
   source: VerifiedRead,
   list: HostList<Subject, T>,
 ) {
@@ -1689,8 +1856,8 @@ function compareStates(first: ChangeState, second: ChangeState): ReadonlySet<Mov
 }
 
 /** Write the identity and the progress of one item as comparable text. */
-function signatureOf({ citation, status, conclusion, attempt, state }: Evidence) {
-  return JSON.stringify([citation.id, status, conclusion, attempt, state]);
+function signatureOf({ citation, status, conclusion, attempt, state, downstream }: Evidence) {
+  return JSON.stringify([citation.id, status, conclusion, attempt, state, downstream]);
 }
 
 /** List the signatures of a part in an order that does not depend on the host. */
@@ -1698,8 +1865,15 @@ function signaturesOf({ items }: Section<Evidence>) {
   return items.map(signatureOf).toSorted();
 }
 
-/** Read lists again and compare them. A list that failed before has nothing to compare. */
-const compareLists = Effect.fn(function* <Subject, T extends Evidence>(
+/**
+ * Read lists again and compare them. A list that failed before has nothing to compare, so it is not
+ * read. The order of the items never counts as a difference.
+ * @param source Target with its API.
+ * @param list Same description as for the first read.
+ * @param first Result of the first read.
+ * @returns Whether an item is new, gone or in another state, and the failure of the second read.
+ */
+export const compareLists = Effect.fn(function* <Subject, T extends Evidence>(
   source: VerifiedRead,
   list: HostList<Subject, T>,
   first: Reading<T>,
@@ -1861,8 +2035,13 @@ function settleCandidate(candidate: Candidate, { moved }: SecondLook): Candidate
   return candidate;
 }
 
-/** Keep the items of a complete part, but permit no conclusion from a missing one. */
-function doubt<T>(section: Section<T>, extent: Extent): Section<T> {
+/**
+ * Keep the items of a complete part, but permit no conclusion from a missing one.
+ * @param section Part to doubt. An incomplete one keeps the reason that it has.
+ * @param extent Extent whose reason explains the doubt.
+ * @returns The part, which is never complete.
+ */
+export function doubt<T>(section: Section<T>, extent: Extent): Section<T> {
   if (isIncomplete(section)) {
     return section;
   }
@@ -2253,14 +2432,14 @@ function settleWorkParts({ checks, statuses, runs, jobs }: WorkParts, look: Seco
 }
 
 /** Limit the logs of one inspection, so that many failed jobs cannot hold it open. */
-const logLimit = 5;
+export const logLimit = 5;
 
 /**
  * Start no log later than this many milliseconds after the start of the collection. A log takes two
  * requests of at most 30 seconds each, so the last one ends before the deadline of the whole work,
  * which would discard the lists that are already read.
  */
-const logStartLimit = 50_000;
+export const logStartLimit = 50_000;
 
 /** Read logs from one source until a common time. */
 type LogSource = {
@@ -2274,8 +2453,12 @@ type LogSource = {
   readonly latestStart: number;
 };
 
-/** Detect a job whose log can explain a failure. */
-function hasFailed({ conclusion }: Job) {
+/**
+ * Detect a job whose log can explain a failure.
+ * @param job Job of a workflow run or of a pipeline.
+ * @returns Whether the job failed or used up its time.
+ */
+export function hasFailed({ conclusion }: Pick<Job, "conclusion">) {
   return conclusion === "failure" || conclusion === "timedOut";
 }
 
@@ -2297,15 +2480,23 @@ function unreadExcerpt(extent: Extent): Excerpt {
   };
 }
 
-/** Read one log if enough time is left. A failure of the host becomes an empty excerpt. */
-const readLog = Effect.fn(function* ({ source, reader, latestStart }: LogSource, jobId: string) {
+/**
+ * Read one log if enough time is left. A failure of the host becomes an empty excerpt.
+ * @param read Read of the log, which sends nothing before it runs.
+ * @param latestStart Latest start of a log in milliseconds since the Unix epoch.
+ * @returns The excerpt, whose coverage states why its text is empty or cut.
+ */
+export const readLog = Effect.fn(function* (
+  read: Effect.Effect<Excerpt, ReadRefusal>,
+  latestStart: number,
+) {
   const now = yield* Clock.currentTimeMillis;
 
   if (now > latestStart) {
     return unreadExcerpt(unanswered);
   }
 
-  const answer = yield* recordFailure(reader.excerpt(source, jobId));
+  const answer = yield* recordFailure(read);
 
   return Result.isSuccess(answer) ? answer.success : unreadExcerpt(failedExtent(answer.failure));
 });
@@ -2330,11 +2521,16 @@ function attachExcerpts(jobs: Section<Job>, excerpts: ReadonlyMap<string, Excerp
 }
 
 /** Quote the logs of the newest failed jobs one after another. The coverage of the jobs stays. */
-const quoteFailures = Effect.fn(function* (logs: LogSource, jobs: Section<Job>) {
+const quoteFailures = Effect.fn(function* (
+  { source, reader, latestStart }: LogSource,
+  jobs: Section<Job>,
+) {
   const excerpts = new Map<string, Excerpt>();
 
   for (const { citation } of selectFailedJobs(jobs.items)) {
-    excerpts.set(citation.id, yield* readLog(logs, citation.id));
+    const excerpt = yield* readLog(reader.excerpt(source, citation.id), latestStart);
+
+    excerpts.set(citation.id, excerpt);
   }
 
   return attachExcerpts(jobs, excerpts);
