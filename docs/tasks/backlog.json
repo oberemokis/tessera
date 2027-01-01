@@ -3787,7 +3787,52 @@
         "docs/specs/mcp.json#/verification/6",
         "docs/specs/security.json#/verification/3"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-04:AC-01",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Send each action alone, then run an approved create, job retry and job cancellation through the product's delivery with a throwaway adapter. Read the stored operation of the create before its request and those of the retry and the cancellation after a withheld one, and count the writes that leave, also for another input, role and approval.",
+          "artifact": "docs/reports.json#/G-04/01"
+        },
+        {
+          "acceptance_id": "G-04:AC-02",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Discard the answers to a create, a job retry and a job cancellation, repeat each call in the same and in a second process, and search by pipeline name for the lost, a never sent and a copied operation. Send a random value in the field variables of a create and read the variables of each pipeline of the branch.",
+          "artifact": "docs/reports.json#/G-04/01"
+        },
+        {
+          "acceptance_id": "G-04:AC-03",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Ask for an exact commit through the product while the branch still points at it, and move the branch before and after the last look. Compare the approved with the started commit.",
+          "artifact": "docs/reports.json#/G-04/01"
+        },
+        {
+          "acceptance_id": "G-04:AC-04",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Read the recorded pipeline from a second process during and after its run, and compare the methods of the requests and the number of pipelines.",
+          "artifact": "docs/reports.json#/G-04/01"
+        },
+        {
+          "acceptance_id": "G-04:AC-05",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Run two cases of runtime/research.test.ts with OpenCode 2.5.1, one of them about the tools of a research session, and repeat a create whose answer was lost.",
+          "artifact": "docs/reports.json#/G-04/01"
+        },
+        {
+          "acceptance_id": "G-04:AC-06",
+          "revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
+          "result": "pass",
+          "check": "Compare both published tables with the recorded answers for each route, and withdraw the role before and after the retry is stored, and the grant to read before it, while counting retry requests.",
+          "artifact": "docs/reports.json#/G-04/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-04/01",
+      "verified_revision": "9b000dc2276617e71f1a94557f054bb8a40f0001",
       "scope": "proposal",
       "area": "G"
     },
