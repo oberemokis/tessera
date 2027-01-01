@@ -11,7 +11,7 @@
         "Final route acceptance the route delivers one commit when the plugin approves a run started from the command line"
       ]
     },
-    "limit": "The test supplies the answers of the model, the reviewer and the approver."
+    "limit": "The test supplies the issue server, the project with its check, and the answers of the model, the reviewer and the approver."
   },
   {
     "id": "AC-01/start-from-plugin",
@@ -25,7 +25,7 @@
         "Final route acceptance the route delivers one commit when the command line approves a run started through the plugin"
       ]
     },
-    "limit": "The test supplies the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
+    "limit": "The test supplies the issue server, the project with its check, and the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
   },
   {
     "id": "AC-01/orca-terminal",
@@ -39,7 +39,7 @@
         "Final route acceptance the route delivers one commit when an Orca terminal approves the plugin's run"
       ]
     },
-    "limit": "The test supplies the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
+    "limit": "The test supplies the issue server, the project with its check, and the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
   },
   {
     "id": "AC-01/refused-review",
@@ -67,7 +67,7 @@
         "Final route acceptance a review of another change stops the route before delivery"
       ]
     },
-    "limit": null
+    "limit": "The test supplies the issue server, the project with its check, and the answers of the model and the reviewer."
   },
   {
     "id": "AC-01/refused-delivery",
@@ -81,7 +81,7 @@
         "Final route acceptance a refused delivery approval leaves the target branch unmoved"
       ]
     },
-    "limit": null
+    "limit": "The test supplies the issue server, the project with its check, and the answers of the model, the reviewer and the approver."
   },
   {
     "id": "AC-01/study",
@@ -112,7 +112,7 @@
         "Final study acceptance a study refuses too long findings"
       ]
     },
-    "limit": null
+    "limit": "The test supplies the findings."
   },
   {
     "id": "AC-01/live-installation",
@@ -120,10 +120,12 @@
     "claim": "A run from a clean checkout of the tested commit, with an unused database and an OpenCode home without sessions or configuration, is accepted.",
     "run": "live",
     "proof": {
-      "kind": "gap",
-      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will also name the version of every program."
+      "kind": "record",
+      "path": "evaluation/acceptance-live.json",
+      "digest": "36dc0ce90232adca1f326b2b0e7b74c248e3cf22d8668675c959681fd566b08f",
+      "shows": "installation"
     },
-    "limit": "The record will not show the clone and the installation commands. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+    "limit": "The record does not show the clone and the installation commands. In a trial with the same file rules the provider received the operator's own `~/.claude/CLAUDE.md`, so the run was not isolated from it."
   },
   {
     "id": "AC-01/live-route",
@@ -131,10 +133,12 @@
     "claim": "The route delivers one change with real services.",
     "run": "live",
     "proof": {
-      "kind": "gap",
-      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will show the commit of the change as the head of the target branch, the three answers, the digests of the evidence and the counted model requests."
+      "kind": "record",
+      "path": "evaluation/acceptance-live.json",
+      "digest": "36dc0ce90232adca1f326b2b0e7b74c248e3cf22d8668675c959681fd566b08f",
+      "shows": "route"
     },
-    "limit": "The program supplies the issue server, the project, the check, the accounts and their authority, so the record will show nothing about real ones. It will not prove who gave the three answers. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+    "limit": "The program supplied the issue server, the project, the check, the accounts and their authority, so the record shows nothing about real ones. An agent and no person gave the three answers, which the record does not show. The change is one line of one file. It follows `specs/change.md` and the check of the project: the agent received one sentence and not the text of the issue, which describes other work. In a trial with the same file rules the provider received the operator's own `~/.claude/CLAUDE.md`, so the run was not isolated from it."
   },
   {
     "id": "AC-01/live-study",
@@ -142,10 +146,12 @@
     "claim": "A standalone study ends with a cited result of a real model.",
     "run": "live",
     "proof": {
-      "kind": "gap",
-      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will show the digest of the study, which is accepted only if its findings cite every source."
+      "kind": "record",
+      "path": "evaluation/acceptance-live.json",
+      "digest": "36dc0ce90232adca1f326b2b0e7b74c248e3cf22d8668675c959681fd566b08f",
+      "shows": "study"
     },
-    "limit": "The program supplies the question and the sources. The record will not show the findings or judge their quality. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+    "limit": "The program supplied the question and the sources. The record does not show the findings or judge their quality. An earlier run with the same revision and model delivered its change but got no study: the model wrote 3,093 characters, the limit is 2,500, and the program gives no second try. In a trial with the same file rules the provider received the operator's own `~/.claude/CLAUDE.md`, so the run was not isolated from it."
   },
   {
     "id": "AC-02/crash-around-dispatch",
@@ -199,7 +205,7 @@
       "file": "guided.test.ts",
       "titles": ["guided delivery block a second check when the first reply is lost"]
     },
-    "limit": null
+    "limit": "The run stays at its check. The case does not show how it ends."
   },
   {
     "id": "AC-02/reconnect",
@@ -213,12 +219,12 @@
         "OpenCode commands over the local API recover one receipt and resume progress across reconnect and plugin reload"
       ]
     },
-    "limit": null
+    "limit": "The plugin runs in the installed OpenCode, but no agent works in the case."
   },
   {
     "id": "AC-02/missed-observations",
     "criterion": "AC-02",
-    "claim": "A client that missed events or holds an expired cursor continues from a snapshot.",
+    "claim": "A client that missed events continues from a snapshot, and one with an expired cursor receives a snapshot.",
     "run": "controlled",
     "proof": {
       "kind": "case",
@@ -228,7 +234,7 @@
         "Run progress over SSE refresh an expired cursor and replay the full retained window in order"
       ]
     },
-    "limit": null
+    "limit": "No agent works in the case. With an expired cursor the case reads the snapshot and no later event."
   },
   {
     "id": "AC-02/duplicate-observers",
@@ -370,7 +376,7 @@
         "guided delivery answer a repeated start after a lost response with the stored run and dispatch once"
       ]
     },
-    "limit": null
+    "limit": "An executor of the tests stands in for OpenCode and counts the dispatches."
   },
   {
     "id": "AC-02/lost-start-response-mcp",
@@ -384,7 +390,7 @@
         "Incoming stdio MCP recover a lost start response without repeating the transition"
       ]
     },
-    "limit": null
+    "limit": "No agent works in the case."
   },
   {
     "id": "AC-02/lost-start-response-issue",
@@ -398,7 +404,7 @@
         "runs started from an issue return the first receipt after a lost answer and a restart with the issue edited in between"
       ]
     },
-    "limit": null
+    "limit": "The test supplies the issue server. No agent works in the case."
   },
   {
     "id": "AC-02/conflicting-decisions",
@@ -424,7 +430,7 @@
       "file": "local-decisions.test.ts",
       "titles": ["local pending decisions one winner lets one of two replies at once take effect"]
     },
-    "limit": null
+    "limit": "An executor of the tests stands in for OpenCode and counts the answers that it received."
   },
   {
     "id": "AC-02/invalid-transition",
@@ -491,7 +497,7 @@
       "file": "workspace/delivery.test.ts",
       "titles": ["requires current access before dispatch and fences a denied operation"]
     },
-    "limit": null
+    "limit": "The case calls the delivery alone, without a client, an agent or a database, and supplies the authority."
   },
   {
     "id": "AC-02/lost-delivery-reply",
@@ -503,7 +509,7 @@
       "file": "workspace/delivery.test.ts",
       "titles": ["recovers a lost Git reply and never replays over a later target"]
     },
-    "limit": null
+    "limit": "The case calls the delivery alone, without a client, an agent or a database, and supplies the authority."
   },
   {
     "id": "AC-02/conflicting-edits",
@@ -515,7 +521,7 @@
       "file": "workspace/delivery.test.ts",
       "titles": ["keeps conflicting edits on both sides until a new candidate is checked"]
     },
-    "limit": "The case delivers no new candidate."
+    "limit": "The case calls the delivery alone, without a client, an agent or a database. The case delivers no new candidate."
   },
   {
     "id": "AC-02/edit-before-commit",
@@ -582,7 +588,7 @@
       "file": "state/postgres-artifacts.test.ts",
       "titles": ["protected evidence content damage blocks both retrieval and advancement"]
     },
-    "limit": null
+    "limit": "The case works with the evidence store and PostgreSQL alone, without a client or an agent."
   },
   {
     "id": "AC-02/missing-commit",

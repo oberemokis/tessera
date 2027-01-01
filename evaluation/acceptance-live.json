@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "revision": "83eafc73ac9c0e444d6c06e38d5b90628cee9898",
+  "startedAt": "2027-01-01T21:09:29.466Z",
+  "endedAt": "2027-01-01T21:11:10.245Z",
+  "outcome": "accepted",
+  "failure": null,
+  "checkoutUnchanged": true,
+  "releaseFailure": null,
+  "versions": {
+    "bun": "1.5.0",
+    "node": "24.22.2",
+    "git": "2.55.0",
+    "postgres": "18.7",
+    "orca": "1.4.310",
+    "openCode": "2.5.1"
+  },
+  "model": "claude-agent/claude-sonnet-5-5",
+  "limit": 29,
+  "clients": {
+    "start": "OpenCode plugin",
+    "approve": "command line in an Orca terminal"
+  },
+  "change": {
+    "base": "14100f048db3d34ee25efe6899f12af987fdeb96",
+    "commit": "03f6720e91293114f949cc92f531126f01b94e40",
+    "digest": "bb6595034676344d62951c91e9bfdb6c610d6821f7edefb1e0c50e9712a708d2"
+  },
+  "decisions": {
+    "plan": "approve",
+    "review": "approve",
+    "delivery": "approve"
+  },
+  "route": {
+    "outcome": "Integrated",
+    "target": "03f6720e91293114f949cc92f531126f01b94e40",
+    "evidence": [
+      "b3adc5353711c8ab49991c0bb57bfddae4c54026f4154721cfa57aa91fdaaab8",
+      "368c606ff49d6531b7f7b7a899834571f32d9b0d4c371122ce1143afe6434a5e",
+      "abc62c1b868e4805b3e1e3799deaf03f1504f45f9eb0bf6b509150300030b42d",
+      "4e4eabc34c19933cd77290b8b8c90cb7bc1bcef7025395da7205feb6572c12da",
+      "8e3c2de849dc423efb1e8945306d2eb301cc96f1e635cbd5f9f3b535b8b616e3",
+      "3cba613f1143a246eae11efada8de3cae2bab643e5779620fae59f622513eee1",
+      "b37ef35d2d1e0a319ea607c73b2ffa94369c5f8d37340f239c85c2f36bac1989",
+      "d3e8923075a1cad00c3878ea8b5afa24ac4a16dac8c2cb44155cb257929f96b5"
+    ]
+  },
+  "deliveryKept": true,
+  "study": "a2fc7cc8b4d335371f3562f98b8cdb29e8850cf7e3c93d8fce492ff7c1ff9a3c",
+  "requests": [
+    {
+      "session": "ses_d2ce953bfffeJQ8PZp5uf5w1o6",
+      "count": 4
+    },
+    {
+      "session": "ses_d2ce8a1c3ffeJOEr4jbT4ctE0u",
+      "count": 3
+    }
+  ],
+  "requestsComplete": true,
+  "answerChannel": "files",
+  "controlled": [
+    "issue server",
+    "project",
+    "check",
+    "study question and sources",
+    "accounts and authority"
+  ]
+}
