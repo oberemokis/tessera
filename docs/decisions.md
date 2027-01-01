@@ -1,6 +1,6 @@
 # Decisions and open questions
 
-Updated: 2026-12-24.
+Updated: 2027-01-01.
 
 ## Product direction
 
@@ -80,8 +80,8 @@ These are design decisions, not a list of implemented features.
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
-| How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
-| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted, one [merge](#adopted-merge) into synthetic branches of a disposable fork, and one [webhook ingress](#webhook-ingress) that is off by default. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
+| How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed. The [measured GitLab routes](#gitlab-pipeline-controls) for create, retry and cancel stay disabled. | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted, one [merge](#adopted-merge) into synthetic branches of a disposable fork, and one [webhook ingress](#webhook-ingress) that is off by default. None of the measured [GitLab pipeline controls](#gitlab-pipeline-controls) is adopted. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
@@ -240,6 +240,302 @@ evidence for a start as follows:
   another token type has to repeat it.
 
 Items 4 and 6 concern only a re-run and a cancellation. They are not met.
+
+## GitLab pipeline controls
+
+**Not adopted on 2027-01-01: creating, retrying and canceling GitLab pipelines stay
+disabled.** The
+[fields of a create](https://docs.gitlab.com/api/pipelines/#create-a-new-pipeline) hold
+no expected commit, and GitLab does not number the attempts of a pipeline. After a lost
+answer, no measured field ties a retry or a cancellation to its request. For a create,
+one trial read back a random value that the request had sent in `variables`, but the
+product does not send this field.
+[G-15](https://github.com/oberemokis/tessera/issues/85) builds the adapter,
+[G-20](https://github.com/oberemokis/tessera/issues/95) is the release gate, and only
+the owner adopts a route.
+
+### GitLab environment and bounds
+
+- The probes ran on 2027-01-01 on GitLab.com, version `19.8.0-pre`. GitLab.com was updated
+  between them: the revision was `ffdbd183a14b` before the first probe and `04e08e6f958`
+  at the last one.
+- They used one private synthetic project with shared runners. It will be deleted, so
+  this section names no pipeline or job IDs.
+- All requests used one account with the role Owner. Apart from those with a trigger
+  token, they used its personal token with 14 scopes, among them `api`. They cannot show
+  which of several people started a pipeline. The personal token may also write
+  branches, tags, triggers and variables, and it
+  [reaches every project of its account](https://docs.gitlab.com/security/tokens/access_token_scopes/).
+  So with this token only Tessera could separate the three actions.
+- Developers may send variables with a create
+  (`ci_pipeline_variables_minimum_override_role` is `developer`). Automatic cancellation
+  of redundant pipelines is on.
+- The pipeline file declares `operation` (a pattern), `mode` (three options) and the name
+  of the pipeline, made from `operation`. Its jobs change nothing. Some print their commit,
+  some sleep, one fails until a project variable changes, and one always fails but is
+  allowed to.
+- A few trials show what can happen. They show no frequency and no guarantee. Unless the
+  text gives a count, a result may rest on one trial. All probes together used 60 short
+  job runs, the agreed maximum.
+- The route probe is the product's orchestration with a throwaway adapter. It ran
+  [startCi and readCi](../orchestration/ci-control.ts) and
+  [deliverWrite](../orchestration/host-delivery.ts) against GitLab with PostgreSQL. The
+  wire format, the enabling decision and the job actions existed only in the probe.
+- The route probe ran three times. The first run stopped when `readCi` refused the
+  Tessera run that held the job retry. The second one repeated the job retry, ran the
+  steps after it and failed after its last request, while it printed a summary. The
+  third one added a retry outside of the product, a late loss of the role for a create
+  and a cancellation, lost answers to a cancellation and to one more create, and the
+  audit records.
+- The product has no GitLab adapter for control. Without a recorded decision, its
+  [support list](../policies/ci-control.ts) shows every action as `notAdopted`.
+- Every branch, tag, variable and trigger of the probes was removed. A last listing
+  showed no branch and no variable of a probe.
+
+### GitLab capability table
+
+| Route | What the request can fix | Observed | Verdict |
+| --- | --- | --- | --- |
+| Create a pipeline by branch | The branch name, the inputs and `variables`. No documented field fixes the project variables. | The answer `201` names the pipeline and its commit. When the branch moved after the last look, the pipeline ran the new commit. The same request sent again started a second pipeline. A random value in `variables` could be read back. A commit ID as `ref` got `400 Reference not found`. | Supported only for starting from an authorized moving branch, if the caller checks the returned commit. Unsupported for an exact commit, for unchanged project variables (not tried), as deduplication, and as proof that a later success belongs to the approved attempt (see the [races](#gitlab-races-and-limits)). |
+| Create a pipeline by tag | The tag name and the inputs | The tag was deleted and made again at another commit. The same name then ran that commit. | Unsupported for an exact commit. |
+| Retry one job | The job ID | The answer `201` names a new job in the same pipeline, on the commit of that pipeline. A later request for the old ID got `403`. Two of three overlapping pairs made two successors each. After a change of a project variable, the retried job succeeded on the same commit, and the job that depends on it ran. | Supported for keeping the commit and for naming the old and the new job. A success can also start the jobs that depend on it. Unsupported as a guarantee of at most one successor or of unchanged project variables. Not safe after a lost answer. |
+| Retry a pipeline | The pipeline ID | The answer `201` names the same pipeline and no attempt. Every failed job got a new job, including one that is allowed to fail. A request decided for the first attempt started a third one after the second had failed. | Unsupported for a selected attempt. |
+| Cancel one job | The job ID | The answer `201` showed `canceling`. The job became `canceled` about 65 to 75 seconds after the request in three cases of a running job. A sibling job ran to its end. A request for the old ID of a retried job left the new job running. A repeated request and one for a finished job also got `201`. | Supported for reaching only the named job. Jobs that depend on it were not measured. Unsupported as a confirmation that the process stopped. Unsupported as proof that this request did something. |
+| Cancel a pipeline | The pipeline ID | For a running pipeline the answer was `200`, and it became `canceled` with its job. A request decided for the first attempt canceled the retried job. For a successful pipeline the answer was also `200`, and it stayed `success`. | Supported as a request. Unsupported for a selected attempt and as a confirmation that a process stopped. |
+| Force the cancellation of a running job | The job ID and `force` | The answer was `201`, and the job stayed `running` for the 28 seconds of the observation. Its end was not read. | Inconclusive for the end of the process. GitLab [documents](https://docs.gitlab.com/api/jobs/#cancel-a-job) `force` only for a job that is `canceling`, which was not tried. |
+| Pipeline trigger token | The branch name and the inputs | It started a pipeline with `source: trigger` under the account of the probes. There was only one account, so it is unknown whether `user` names who used the token. A retry and a cancellation got `401`, so here GitLab itself separated the actions. | Unsupported for a retry and a cancellation. Inconclusive as a better guarantee for a create, because only one was sent. |
+
+This table shows what identifies the effect of each request:
+
+| Route | Pipeline or job | Selected attempt | Returned revision | Correlation after a lost answer |
+| --- | --- | --- | --- | --- |
+| Create a pipeline | A new pipeline with `id` and `iid` | None, because each request makes a new pipeline | `sha`, where the branch or tag stood when GitLab handled the request | Inconclusive. A random value in `variables` was read back in one trial, and the product does not send it (see the [races](#gitlab-races-and-limits)). A search by name can find a candidate, but the name proves no origin. |
+| Retry one job | The old job in the request, the new one in the answer | The old job ID, without protection against overlapping requests | The commit of the pipeline, also after the branch moved | Not safe. The new job is in the list at once, but no field of it names the operation or the predecessor. |
+| Retry a pipeline | The same pipeline with new jobs for the failed ones. A skipped job that depends on them keeps its ID. | None | The commit of the pipeline | Not safe. No field of a job names the operation. |
+| Cancel one job | The named job. Jobs that depend on it were not measured. | The job ID, but only for a job that was itself retried, because its successor has another ID. A skipped dependent job keeps its ID and can run later. | The commit of the pipeline | Not safe. There was only one account, so it is unknown whether `user` names who canceled. No field names the operation. |
+| Cancel a pipeline | Whatever runs in the pipeline now | None | The commit of the pipeline | Not safe, for the same reason. |
+
+**Creating a pipeline stays disabled.** It is supported only for an authorized branch
+that may move, together with a check of the returned commit. That check detects a wrong
+commit after the start and does not prevent it. By then the jobs of that commit may have
+run, with every variable and the job token that GitLab gives them. The check says
+nothing about project variables that changed after the approval. GitLab accepts the same
+request again and starts a second pipeline. So after a lost answer the same operation is
+not sent again, and a person has to find out what happened. Nothing stops a new approval
+of the same create, which starts a second pipeline. The pipeline keeps its ID and commit
+when somebody retries a job in it, so an approved start that failed can later look like
+a success.
+
+The request can also carry `variables`, which change what the jobs do. An approved
+[start of the product](../runtime/ci-control.ts) has no place for them. An adapter must
+not send them unless the approval and its digest cover them.
+
+**Retrying a job or a pipeline stays disabled.** A retried job keeps the commit of its
+pipeline, and both jobs are named. But one job can get two successors, a retried job
+reads the current project variables, and its success can start jobs that the approval
+does not name. A retry of a pipeline selects no attempt, so a late request can start
+another one.
+
+**Canceling a job or a pipeline stays disabled.** A request for a job reached neither
+its sibling nor the successor of a retried job. A dependent job keeps its ID while the
+jobs before it are retried, so for such a job a late request can name a later round. The
+ID of a pipeline reaches whatever runs now. The answer says that GitLab took the
+request, not that it stopped anything. The final state has to be read later. Even
+`canceled` is only a state that GitLab reports. It is no proof that a process on a
+runner stopped.
+
+A research run cannot start, retry or cancel a pipeline. Its session has
+[one reader and no other tool](../runtime/research.test.ts), checked on OpenCode 2.5.1.
+There is no role `researcher`. The role `reviewer` has only
+[`repository.read`](../policies/access.ts). The role `implementer` may read and also
+control pipelines, so the role would not stop a research run that has it. Its session
+does, and without a recorded decision every action is refused as well.
+
+### GitLab route probe
+
+The product's orchestration gave these results with the throwaway adapter. What it leaves
+open stands under the [races](#gitlab-races-and-limits).
+
+- **Stored first:** an approved create is stored as `dispatched` before the request,
+  with the action, the workflow, the commit and a digest of the branch and the inputs.
+  The probe stored a job retry and a job cancellation the same way, with the action, the
+  job, its pipeline, the commit and a digest of the request. One request leaves. The
+  same call again sends nothing, also when a second process makes it later. By the code,
+  a [second digest](../policies/host-write.ts) also covers the account and the request
+  ID, which the approval names too. The audit has columns for the account, the approval
+  and the operation. Their values were not compared.
+- **A second process** with the same database reads the recorded pipeline and its end with
+  `GET` requests only. No new pipeline appeared.
+- **Exact commit:** refused as `exactCommit`, although the branch still points at it.
+  Nothing is sent.
+- **Moved branch:** a move before the last look is refused as `moved`, and nothing is sent.
+  A move after the last look still starts one pipeline, at the new commit. A read shows the
+  approved and the started commit, and the gate is `mismatch`.
+- **Refused create:** a missing decision (`notAdopted`), another input (`inputs`), a role
+  that may only read and the approval of another request (both `approval`) send nothing.
+- **Retry and cancellation of a pipeline:** refused as `attemptUnbound`, also with a
+  decision and an adapter without limits. The product has no route for them.
+- **Approved job retry:** one request leaves, and the result names the new job and the
+  commit. The same call and a second process send nothing.
+- **Refused job action:** a retry and a cancellation with a role that may only read, a
+  retry without the grant to read, a cancellation with the approval of a retry, and a
+  retry for another commit send nothing. A denial for the role also
+  [revokes the approval](../state/postgres-approvals.ts). The same retry stayed refused
+  when the role returned.
+- **Role lost late:** if the role ends after the operation is stored and before the last
+  check of the authority, a create, a retry and a cancellation are `forbidden`. Nothing
+  is sent, and the operation ends as `absent`. The same call stays refused after the
+  role returns and sends nothing.
+- **Approved job cancellation:** one request leaves, and the same call sends nothing. The
+  result is `published` while the job is still `canceling`. It means that GitLab accepted
+  the request. Only a later read shows the end.
+- **Audit:** in the last run, each of five creates and two cancellations left records of
+  its request, approval and dispatch, and of its end unless the answer was lost. A late
+  loss of the role left a denial. A record of a dispatch is written before the last
+  check, so it does not prove that a request left: two of the seven belong to operations
+  that sent nothing and ended as `absent`. The records of a job retry were not read. The
+  stored text did not contain the token.
+
+### GitLab races and limits
+
+Observed at GitLab:
+
+- **Commit:** a field `sha` with forty zeros was accepted without a warning, and the
+  pipeline ran the tip of the branch.
+- **Names:** a branch and a tag of one name give `400 Ref is ambiguous`. The full name
+  `refs/heads/…` resolves it.
+- **Inputs:** a wrong, unknown or missing input gets `400` before anything runs.
+- **Search:** in one case a search by pipeline name (`workflow:name`) found the pipeline
+  of a lost answer at once. For an operation that was never sent, and for a part of a
+  name, the search found none. A pipeline whose file fixed the name of a foreign
+  operation was found under that name and not under its own. An empty search never
+  proves that no pipeline exists.
+- **Variables of a create:** one create sent a random value in `variables`. Its answer
+  did not show the value, but the
+  [variables of the pipeline](https://docs.gitlab.com/api/pipelines/#retrieve-pipeline-variables)
+  did, about two seconds later and again after the end. The file of the branch set the
+  same key to another value, and a create without the field showed no variables there.
+  So in this trial, unlike a name, the value did not come from the file. Whoever knows
+  the value can send it again, and a list without it does not prove that no pipeline
+  exists. The job saw the value of the request and not that of the file. By the
+  [documentation](https://docs.gitlab.com/ci/variables/#cicd-variable-precedence) such a
+  variable also replaces a project variable of the same name.
+- **Push:** one push of a branch whose file needs an input made a `failed` pipeline
+  without jobs (`source: push`). The missing input is the likely cause. That pipeline
+  stands beside the requested one of the same commit.
+- **Overlapping retries of a job:** three times, two requests for one job went out at
+  the same time. Once the answers were `201` and `403`, and the job got one successor.
+  Twice both answers were `201`, and both successors ran. The
+  [documentation of the job retry](https://docs.gitlab.com/api/jobs/#retry-a-job)
+  promises no check against this.
+- **Retries of a pipeline:** while the jobs of one retry ran, two more requests went out
+  at the same time. Both got `201` and added no jobs. The
+  [documentation](https://docs.gitlab.com/api/pipelines/#retry-jobs-in-a-pipeline) names
+  `409 Conflict` for overlapping retries since GitLab 19.6. No failed job was left to
+  retry then, so this does not test the documented lock. The old ID of a job also gets
+  `403` when a retry of the pipeline, and not of the job, made its successor.
+- **State after a retry:** the answer to a retry of a failed pipeline still showed
+  `failed`, the end of the earlier attempt. A successful pipeline went back to `running`
+  after a retry of one of its jobs, and again after a retry of the pipeline. So the
+  answer does not tell how the new attempt ends, and an end that was read once can
+  change.
+- **Dependent jobs:** after a successful retry GitLab continued with the dependent job.
+  That job had been `skipped` and kept its ID through each round. A retry of a job that
+  had already succeeded also got `201`, but did not run the finished dependent job
+  again.
+- **Canceled job:** it can be retried too, and the retry makes a new job.
+- **Time to cancel:** it was about 65 to 75 seconds after the request in five cases,
+  three through the job and two through its pipeline. In the four cases with both times,
+  the job ended about 79 or 139 seconds after its start. So the time may depend on when
+  the request comes. The pipeline file gives the `after_script` 15 seconds. In the two
+  cases whose log was read, it ran to its end and the main script did not reach its last
+  line. These times are neither a minimum nor a maximum. One job that had just started
+  was canceled within about a second. The pipeline shows `canceling` only after its
+  other jobs have ended.
+
+Left open by the product's orchestration:
+
+- **Lost answer:** the call for a create, a job retry or a job cancellation answers
+  `uncertain`. A repeat and a second process send nothing. Each request had taken
+  effect, and the record does not know it: for a create `readCi` shows `dispatched`, no
+  pipeline and the gate `inconclusive`. Not sending again protects only the same
+  operation: the same create under a new approval was sent and started a second
+  pipeline.
+- **Second approval for a retried job:** refused as `moved`, because the probe looks for a
+  successor first. The product uses this word for a branch, and the probe reused it for a
+  job that has a successor. The look and the request are two steps, so the race stays open.
+- **Unreadable effects:** `readCi` refuses every CI operation of a run as damaged if one of
+  them is a job retry or a job cancellation with a stored effect, because it knows only the
+  effect of a start. Only the retry was tried.
+- **Unseen retry:** GitLab does not number the attempts of a pipeline, so the adapter of
+  the probe always reported attempt `1`, and the attempt check of the gate had nothing
+  to compare. A failed job was retried outside of the product after a project variable
+  had changed. The gate of the same operation went from `failed` to `eligible`, also in
+  a second process, and nobody had approved the retry.
+
+Not measured:
+
+- **Only documented:** `429` for each retry and for the cancellation of a
+  [job](https://docs.gitlab.com/api/jobs/#cancel-a-job) and of a
+  [pipeline](https://docs.gitlab.com/api/pipelines/#cancel-all-jobs-for-a-pipeline),
+  with `Retry-After` for all but the
+  [retry of a pipeline](https://docs.gitlab.com/api/pipelines/#retry-jobs-in-a-pipeline),
+  `force` for a job that is `canceling`, `job_inputs` for the
+  [retry of a job](https://docs.gitlab.com/api/jobs/#retry-a-job) (GitLab 18.10) and the
+  endpoint for a
+  [pipeline of a merge request](https://docs.gitlab.com/api/merge_requests/#create-merge-request-pipeline).
+- **Not tried at GitLab:** other people and service accounts, access levels below Owner,
+  protected branches and environments, `CI_JOB_TOKEN`, fine-grained tokens, downstream
+  pipelines, self-managed installations, files included from other projects, a create
+  after a project variable changed, a project that forbids `variables`, jobs that depend
+  on a canceled job, a late cancellation of a dependent job after the jobs before it
+  were retried, a cancellation while the runner is not reachable, an automatic
+  cancellation during a request, and a lost answer to a retry or cancellation of a
+  pipeline, which the product never sends.
+- **Not tried in the product:** two processes that send the same approved operation at
+  the same time, a process that ends between the stored operation and the answer, a role
+  that ends after the last check, an approval or an adoption decision that is withdrawn
+  after the operation is stored, and the [refusals](../policies/ci-control.ts)
+  `definition`, `secrets` and `fork` with a GitLab project.
+
+### Evidence required to enable GitLab controls
+
+Before a route is enabled, each item that concerns it has to be met. Each route also
+needs its own [adoption decision](specs/git-hosting.json).
+
+1. **Create:** a field or a documented rule of GitLab binds the commit, or the owner
+   decides that a check after the start is enough. That decision names the variables,
+   tokens and other credentials that a started pipeline can reach, because the check
+   comes after their use.
+2. **Retry of a job:** a documented rule gives one job ID at most one successor, and
+   overlapping requests confirm it. A field names the predecessor. The approval names
+   the dependent jobs that a success can start, or the route refuses such a job.
+3. **Retry or cancellation of a pipeline:** GitLab names the attempt and refuses a request
+   for an earlier one.
+4. **Cancellation:** a signal shows that the process ended, or a contract of the product
+   separates "requested" from "ended".
+5. **Product:** the product stores the effect of a job action, and `readCi` can read it.
+   The gate detects a retry that nobody approved, or a result after such a retry does
+   not count. While an operation is uncertain, a new approval for the same target and
+   inputs is refused, or it names the open operation and a person settles that one
+   first. A GitLab adapter passes against controlled servers. For each action, a denied,
+   revoked or mismatched request through the product's own route sends nothing and
+   leaves an audit record. The cases under "Not tried in the product" are shown too: a
+   late withdrawal sends nothing, and two processes or a process that ends early cause
+   at most one request.
+6. **Account:** the same probes give the same results with a service account, with the
+   access level, the token type and the smallest scopes that an installation would
+   really use. A second account shows which fields name who started, retried or
+   canceled.
+7. **Lost answer:** settling one needs a value that GitLab records for this one request
+   and that no other request, person or pipeline file can produce. For a create, a
+   random value in `variables` is a candidate. The product would have to store it before
+   the request and bind it to the approval, and probes with other accounts would have to
+   show who can read or copy it. For a retry and a cancellation no candidate was
+   measured. Until then a matching name, a matching value or an empty search settles
+   nothing.
+8. **Project variables:** for a create and a retry, Tessera compares the variables that
+   the jobs read with those at the approval, or the owner accepts that they can change.
 
 ## GitHub merges
 
