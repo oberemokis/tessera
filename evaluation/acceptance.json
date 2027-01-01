@@ -1,0 +1,644 @@
+[
+  {
+    "id": "AC-01/start-from-command-line",
+    "criterion": "AC-01",
+    "claim": "The command line starts a run from an issue, and the plugin approves its plan together with the issue record that the run cites. The plan quotes the one stored engineering plan. The agent works in a checkout of its own, each stage has its own execution, and the route delivers one commit. Both clients read the evidence, also after a new connection.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance the route delivers one commit when the plugin approves a run started from the command line"
+      ]
+    },
+    "limit": "The test supplies the answers of the model, the reviewer and the approver."
+  },
+  {
+    "id": "AC-01/start-from-plugin",
+    "criterion": "AC-01",
+    "claim": "The plugin starts a run from an issue, and the command line approves its plan together with the issue record that the run cites. The agent works in a checkout of its own, the route delivers one commit, and both clients read the evidence.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance the route delivers one commit when the command line approves a run started through the plugin"
+      ]
+    },
+    "limit": "The test supplies the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
+  },
+  {
+    "id": "AC-01/orca-terminal",
+    "criterion": "AC-01",
+    "claim": "The plugin starts a run from an issue, and the command line in a terminal of the installed Orca approves its plan together with the issue record that the run cites. The agent works in a checkout of its own, the route delivers one commit, and both clients read the evidence.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance the route delivers one commit when an Orca terminal approves the plugin's run"
+      ]
+    },
+    "limit": "The test supplies the answers of the model, the reviewer and the approver. The case does not read the evidence after a new connection."
+  },
+  {
+    "id": "AC-01/refused-review",
+    "criterion": "AC-01",
+    "claim": "After a refused review the target branch does not move, and the delivery refuses the inputs of the run.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance a rejected review leaves the target unmoved and its inputs cannot be integrated"
+      ]
+    },
+    "limit": "The test supplies the refusal, so the row says nothing about the judgment of a real reviewer."
+  },
+  {
+    "id": "AC-01/review-of-another-change",
+    "criterion": "AC-01",
+    "claim": "A review that names another change stops the route before the approver is asked.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance a review of another change stops the route before delivery"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-01/refused-delivery",
+    "criterion": "AC-01",
+    "claim": "Without the approval of the delivery nothing is reserved and the target branch does not move.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": [
+        "Final route acceptance a refused delivery approval leaves the target branch unmoved"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-01/study",
+    "criterion": "AC-01",
+    "claim": "A standalone study cites every declared source and leaves the files, refs and checkouts of the project unchanged.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-study.test.ts",
+      "titles": [
+        "Final study acceptance a study cites every declared source without changing the project"
+      ]
+    },
+    "limit": "The test supplies the findings, so the row says nothing about those of a real model."
+  },
+  {
+    "id": "AC-01/refused-study",
+    "criterion": "AC-01",
+    "claim": "Findings that leave a source uncited, are missing, are no JSON or are too long are never stored as the result of a study.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-study.test.ts",
+      "titles": [
+        "Final study acceptance a study refuses an uncited source",
+        "Final study acceptance a study refuses a missing file",
+        "Final study acceptance a study refuses text that is no JSON",
+        "Final study acceptance a study refuses too long findings"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-01/live-installation",
+    "criterion": "AC-01",
+    "claim": "A run from a clean checkout of the tested commit, with an unused database and an OpenCode home without sessions or configuration, is accepted.",
+    "run": "live",
+    "proof": {
+      "kind": "gap",
+      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will also name the version of every program."
+    },
+    "limit": "The record will not show the clone and the installation commands. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+  },
+  {
+    "id": "AC-01/live-route",
+    "criterion": "AC-01",
+    "claim": "The route delivers one change with real services.",
+    "run": "live",
+    "proof": {
+      "kind": "gap",
+      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will show the commit of the change as the head of the target branch, the three answers, the digests of the evidence and the counted model requests."
+    },
+    "limit": "The program supplies the issue server, the project, the check, the accounts and their authority, so the record will show nothing about real ones. It will not prove who gave the three answers. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+  },
+  {
+    "id": "AC-01/live-study",
+    "criterion": "AC-01",
+    "claim": "A standalone study ends with a cited result of a real model.",
+    "run": "live",
+    "proof": {
+      "kind": "gap",
+      "reason": "The live run follows the tested commit, so no record exists yet. An accepted one will show the digest of the study, which is accepted only if its findings cite every source."
+    },
+    "limit": "The program supplies the question and the sources. The record will not show the findings or judge their quality. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+  },
+  {
+    "id": "AC-02/crash-around-dispatch",
+    "criterion": "AC-02",
+    "claim": "A process that ends before or after the dispatch causes no second dispatch.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": [
+        "guided delivery replay one DBOS workflow across two crashes without reselecting or dispatching twice"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/lost-session-id",
+    "criterion": "AC-02",
+    "claim": "If the process ends before it saves the session ID, the run stays at its step, and a further step ends as `UnknownOutcome` without a second session or a prompt.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route a process lost before it saved the session ID leaves the run blocked without a second session"
+      ]
+    },
+    "limit": "A person has to cancel the blocked run, which the case does not show."
+  },
+  {
+    "id": "AC-02/lost-dispatch-reply",
+    "criterion": "AC-02",
+    "claim": "A lost reply to a dispatch is reconciled with the work that it started.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "harness.test.ts",
+      "titles": [
+        "composable harnesses recover a required agent inside two parents after losing the DBOS dispatch reply"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/lost-check-reply",
+    "criterion": "AC-02",
+    "claim": "A check whose reply was lost is not repeated.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": ["guided delivery block a second check when the first reply is lost"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/reconnect",
+    "criterion": "AC-02",
+    "claim": "A plugin recovers its receipt and resumes the progress after a reconnect.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-opencode.test.ts",
+      "titles": [
+        "OpenCode commands over the local API recover one receipt and resume progress across reconnect and plugin reload"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/missed-observations",
+    "criterion": "AC-02",
+    "claim": "A client that missed events or holds an expired cursor continues from a snapshot.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-progress.test.ts",
+      "titles": [
+        "Run progress over SSE replace a gap with an authorized snapshot and continue after its cursor",
+        "Run progress over SSE refresh an expired cursor and replay the full retained window in order"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/duplicate-observers",
+    "criterion": "AC-02",
+    "claim": "Two hosts that observe and check one session at once leave one journal entry for its end, one check and one report.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route two hosts that observe and check one session at once save one result and run one check"
+      ]
+    },
+    "limit": "Both hosts run in one process."
+  },
+  {
+    "id": "AC-02/cancel-active-work",
+    "criterion": "AC-02",
+    "claim": "A cancellation drains the original session, also when the work completes late.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": [
+        "guided delivery cancel during complete and drain the original session",
+        "guided delivery cancel during hold and drain the original session"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/pause-before-work",
+    "criterion": "AC-02",
+    "claim": "A run that is paused at the safe point after its approval starts no session until it is resumed.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-interruptions.test.ts",
+      "titles": [
+        "Interruptions of the final route a run paused after approval works only once it is resumed"
+      ]
+    },
+    "limit": "The case does not pause a run whose session is at work."
+  },
+  {
+    "id": "AC-02/edit-after-crash",
+    "criterion": "AC-02",
+    "claim": "After a lost process the check judges the edited content of the same session, without a second prompt.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route an edit after a lost process is checked in the same session without a second prompt"
+      ]
+    },
+    "limit": "The run has one attempt, so the case shows no correction after the failed check."
+  },
+  {
+    "id": "AC-02/inconclusive-evaluation",
+    "criterion": "AC-02",
+    "claim": "Without a fresh measurement a run does not succeed.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": ["guided delivery a successful prompt with no fresh measurements cannot pass"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/retry-exhaustion",
+    "criterion": "AC-02",
+    "claim": "Corrections after failed checks end at the configured number of attempts.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": [
+        "guided delivery exhaust two fresh failed checks on distinct attempts and pin both reports"
+      ]
+    },
+    "limit": "The case shows the limit of attempts only. The rows `AC-02/usage-limit`, `AC-02/time-limit` and `AC-02/child-limit` show the others."
+  },
+  {
+    "id": "AC-02/usage-limit",
+    "criterion": "AC-02",
+    "claim": "Corrections end at the first limit that they reach: the units of the stage, its attempts or the corrections of the whole plan. No stage spends more units than it holds.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "harness.test.ts",
+      "titles": [
+        "composable harnesses bound retries with 1 units, 4 attempts and 3 corrections",
+        "composable harnesses bound retries with 4 units, 2 attempts and 3 corrections",
+        "composable harnesses bound retries with 4 units, 4 attempts and 2 corrections"
+      ]
+    },
+    "limit": "A unit is one attempt, neither a token nor an amount of money. The corrected stage is a check and not an agent."
+  },
+  {
+    "id": "AC-02/time-limit",
+    "criterion": "AC-02",
+    "claim": "The deadline of a plan stays the same after a new connection to the database. After it no further child starts, and a working agent is stopped without another caller.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "harness.test.ts",
+      "titles": [
+        "composable harnesses the database deadline survives reconnection and blocks the next child",
+        "composable harnesses DBOS wakes a running child at expiry without another caller or observation"
+      ]
+    },
+    "limit": "The cases do not show work whose end cannot be confirmed after the deadline."
+  },
+  {
+    "id": "AC-02/child-limit",
+    "criterion": "AC-02",
+    "claim": "A plan with more children or deeper nesting than its bounds allow, or with more units for its children than their parent holds, does not start and creates no operation.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "harness.test.ts",
+      "titles": [
+        "composable harnesses reject invalid bindings, unreachable routes, over-allocation and privilege escalation before launch"
+      ]
+    },
+    "limit": "The case shows that each plan is refused, but not for which reason. It covers the stages of a plan and not the sessions that an agent starts itself."
+  },
+  {
+    "id": "AC-02/lost-start-response",
+    "criterion": "AC-02",
+    "claim": "A start that is repeated after a lost response returns the stored run and dispatches once.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": [
+        "guided delivery answer a repeated start after a lost response with the stored run and dispatch once"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/lost-start-response-mcp",
+    "criterion": "AC-02",
+    "claim": "A start through MCP that is repeated after a lost response does not repeat the transition.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-mcp.test.ts",
+      "titles": [
+        "Incoming stdio MCP recover a lost start response without repeating the transition"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/lost-start-response-issue",
+    "criterion": "AC-02",
+    "claim": "A start from an issue that is repeated after a lost answer returns the first receipt, even if the issue changed in between.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-issues.test.ts",
+      "titles": [
+        "runs started from an issue return the first receipt after a lost answer and a restart with the issue edited in between"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/conflicting-decisions",
+    "criterion": "AC-02",
+    "claim": "Of an approval and a rejection that rest on the same state of a run the second is refused with `version`, and the run follows the first, in both orders and if both are sent at once.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route of an approval and a rejection sent at once only one decides the run"
+      ]
+    },
+    "limit": "If both are sent at once, one execution shows only the order in which they happened to arrive."
+  },
+  {
+    "id": "AC-02/competing-answers",
+    "criterion": "AC-02",
+    "claim": "Of two native answers sent at once only one takes effect.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-decisions.test.ts",
+      "titles": ["local pending decisions one winner lets one of two replies at once take effect"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/invalid-transition",
+    "criterion": "AC-02",
+    "claim": "The API refuses a request key that is used again for a changed start or for a cancellation, a second start of a stored run, and a plan decision with the digest of another plan. The run then still takes a rejection at its original state, and a cancellation after this end is refused and changes nothing.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "local-api.test.ts",
+      "titles": [
+        "Authenticated Effect API distinguish key reuse from stale decisions and reject a plan without granting work"
+      ]
+    },
+    "limit": "The case sends no pause or resume that the state of the run forbids."
+  },
+  {
+    "id": "AC-02/event-order",
+    "criterion": "AC-02",
+    "claim": "The replay refuses a history in which a success follows a cancellation, and one in which an event repeats an earlier sequence number.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "core/sequential.test.ts",
+      "titles": [
+        "invalid history: a late success cannot replace cancellation",
+        "reject order violations: a repeated sequence"
+      ]
+    },
+    "limit": "The cases replay invented histories without a database. The same file has more cases for approval, identity and order, which this matrix does not run."
+  },
+  {
+    "id": "AC-02/access-revoked-during-work",
+    "criterion": "AC-02",
+    "claim": "An account whose write access is revoked during the work cannot advance the run any more, but still cancels its own session. The approver cannot cancel it.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "guided.test.ts",
+      "titles": [
+        "guided delivery stop only the owned session after repository write access is revoked"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/access-revoked-at-delivery",
+    "criterion": "AC-02",
+    "claim": "The delivery asks for the current access again before the dispatch, so a revocation after the inspection denies it.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance.test.ts",
+      "titles": ["Final route acceptance access revoked after inspection denies the dispatch"]
+    },
+    "limit": "The case does not repeat the delivery after the access returns."
+  },
+  {
+    "id": "AC-02/denied-delivery-replay",
+    "criterion": "AC-02",
+    "claim": "A denied delivery stays fenced when it is repeated.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "workspace/delivery.test.ts",
+      "titles": ["requires current access before dispatch and fences a denied operation"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/lost-delivery-reply",
+    "criterion": "AC-02",
+    "claim": "A lost reply of Git is reconciled without a second update of the target branch.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "workspace/delivery.test.ts",
+      "titles": ["recovers a lost Git reply and never replays over a later target"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/conflicting-edits",
+    "criterion": "AC-02",
+    "claim": "Conflicting edits block the delivery, and both versions stay as they are.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "workspace/delivery.test.ts",
+      "titles": ["keeps conflicting edits on both sides until a new candidate is checked"]
+    },
+    "limit": "The case delivers no new candidate."
+  },
+  {
+    "id": "AC-02/edit-before-commit",
+    "criterion": "AC-02",
+    "claim": "Content that changes after its check is not committed.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-interruptions.test.ts",
+      "titles": [
+        "Interruptions of the final route a checkout edited after its check is not committed"
+      ]
+    },
+    "limit": "The case edits a tracked file and adds no new one. An edit in the short window between the last comparison and `git commit` creates no branch and no delivery, but it leaves a commit in the leased checkout."
+  },
+  {
+    "id": "AC-02/edit-during-review",
+    "criterion": "AC-02",
+    "claim": "Content that changes during the review or during the approval is not delivered without a new check.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-interruptions.test.ts",
+      "titles": [
+        "Interruptions of the final route a checkout edited during review is not delivered",
+        "Interruptions of the final route a checkout edited while the approver decides is not delivered"
+      ]
+    },
+    "limit": "The cases edit a tracked file and do not carry out the new check."
+  },
+  {
+    "id": "AC-02/study-of-changed-project",
+    "criterion": "AC-02",
+    "claim": "A study stops without a stored result if a tracked file of the project changes while the agent works.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-study.test.ts",
+      "titles": ["Final study acceptance a study stops if the project changes"]
+    },
+    "limit": "The study compares HEAD, the refs and the status lines, so it does not see a change of an ignored file. The case moves neither HEAD nor a ref, and it does not show that a study refuses to start in a project with uncommitted changes."
+  },
+  {
+    "id": "AC-02/missing-artifact",
+    "criterion": "AC-02",
+    "claim": "A stage artifact that is lost during the review stops the route before the approval of the delivery.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route a stage artifact lost during the review stops the route before the approver is asked"
+      ]
+    },
+    "limit": "The case does not show the route after the artifact is restored."
+  },
+  {
+    "id": "AC-02/damaged-artifact",
+    "criterion": "AC-02",
+    "claim": "Damaged bytes of an artifact are neither read nor used to advance a run.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "state/postgres-artifacts.test.ts",
+      "titles": ["protected evidence content damage blocks both retrieval and advancement"]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/missing-commit",
+    "criterion": "AC-02",
+    "claim": "A commit that is lost during the approval stops the delivery as uncertain before the target branch moves, and a repeated delivery only inspects the recorded operation.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "acceptance-failures.test.ts",
+      "titles": [
+        "Failures of the accepted route a commit lost during the approval stops the delivery before the target moves"
+      ]
+    },
+    "limit": "The reservation stays, and the repeated delivery remains uncertain after the commit is restored. The case does not show a new approval of the same change."
+  },
+  {
+    "id": "AC-02/stale-restore",
+    "criterion": "AC-02",
+    "claim": "A run from a stale restore is held before any dispatch.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "state/restore.test.ts",
+      "titles": [
+        "guided recovery hold an earlier approval even with no operations in the restored ledger",
+        "guided recovery report the enrolled work of a restored run without permitting dispatch or changing it"
+      ]
+    },
+    "limit": "The inspection of a restore checks neither the Git objects nor the operations at a host. The operator has to compare both, as `state/recovery.md` describes."
+  },
+  {
+    "id": "AC-02/restored-session",
+    "criterion": "AC-02",
+    "claim": "After a restore an inspection finds the session of the submitted prompt, and no step sends the prompt again.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "state/restore.test.ts",
+      "titles": [
+        "guided recovery locate a session beyond a stale fence and reconcile a submitted prompt without redispatch"
+      ]
+    },
+    "limit": null
+  },
+  {
+    "id": "AC-02/incompatible-workflow-version",
+    "criterion": "AC-02",
+    "claim": "After a restore a missing report shows as unavailable evidence, and a foreign snapshot and another workflow version are refused.",
+    "run": "controlled",
+    "proof": {
+      "kind": "case",
+      "file": "state/restore.test.ts",
+      "titles": [
+        "guided recovery surface a lost report even after projection repair, reject foreign snapshots and version drift"
+      ]
+    },
+    "limit": null
+  }
+]

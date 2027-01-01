@@ -35,8 +35,10 @@ export const WorkerService = S.Struct({
   }),
 });
 
-/** Exit points for guided prompt dispatch and cancellation. */
+/** Exit points for guided session creation, prompt dispatch and cancellation. */
 export const GuidedCrash = S.Literals([
+  /** Exit with code 75 after fully reading the successful reply to a session creation. */
+  "created",
   /** Exit with code 71 before allowing the resume action. */
   "before",
   /** Exit with code 72 after fully reading a successful prompt response. */
@@ -59,7 +61,7 @@ export const HarnessMode = S.Literals([
 
 /** A restart uses the original ticket and only its workflow's fault injection settings. */
 type RestartRequest =
-  /** Guided can interrupt an individual prompt or cancellation request. */
+  /** Guided can interrupt an individual session creation, prompt or cancellation request. */
   | {
       /** Resume this guided execution. */
       ticket: Ticket;

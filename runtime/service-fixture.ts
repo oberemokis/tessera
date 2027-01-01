@@ -33,6 +33,9 @@ export type Scenario = {
     | ModelCall
     /** Omit the tool call to stream a plain completion message. */
     | undefined;
+
+  /** Delay each reply until this resolves. The assistant works meanwhile. */
+  released?: () => Promise<void>;
 };
 
 /** Build the assistant's only tool call, preserving the ID used in session provenance. */
@@ -190,6 +193,8 @@ function scenarioResponse(scenario: Scenario) {
     for await (const chunk of request) {
       body += chunk;
     }
+
+    await scenario.released?.();
 
     const tool = scenario.respond(body);
 

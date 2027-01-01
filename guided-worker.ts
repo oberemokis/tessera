@@ -18,7 +18,7 @@ const Input = S.Struct({
   /** Supply the PostgreSQL URL for workflow steps and DBOS system storage. */
   url: S.String,
 
-  /** Select an exit point: resume, successful prompt response, cancellation request, or none. */
+  /** Select an exit point: created session, resume, successful prompt, cancellation, or none. */
   crash: GuidedCrash,
 
   /** Supply the service base URL, headers, directory, workspace, and model settings. */
@@ -57,9 +57,28 @@ async function main() {
       return true;
     },
 
-    /** Forward requests and simulate a crash after successful prompt responses when configured. */
+    /** Forward requests and simulate a crash after the configured successful response. */
     fetch: async (request, options) => {
       const response = await fetch(request, options);
+
+      /** In created mode, the successful reply to a new session triggers exit code 75. */
+      function isCreatedModeSession() {
+        // The same path lists sessions with GET, and the method can arrive in either argument.
+        const method = options?.method ?? (request instanceof Request ? request.method : "GET");
+
+        return (
+          crash === "created" &&
+          response.ok &&
+          method === "POST" &&
+          new URL(response.url).pathname === "/api/session"
+        );
+      }
+
+      if (isCreatedModeSession()) {
+        await response.arrayBuffer();
+
+        process.exit(75);
+      }
 
       /** In after mode, successful responses with URLs ending in /prompt trigger exit code 72. */
       function isAfterModePromptSuccess() {

@@ -273,3 +273,339 @@ capture through atomic installation of the returned tree, or use one
 compare-and-swap against the captured base. Never install individual files
 from the preview. The caller owns Git I/O and authenticates all approvals,
 inventories and reports.
+
+## Final acceptance
+
+The [matrix](acceptance.json) has one row for each claim: the complete route
+across both ADEs and a standalone study (`AC-01`), and each
+[injected failure](../docs/execution.md#poc-acceptance-evidence) (`AC-02`).
+The same section demands that recovery does not blindly duplicate execution,
+that invalid transitions are rejected, that configured limits are respected at
+their declared boundaries and that completion has inspectable evidence. Other
+rows of `AC-02` cover the transitions and the limits. A row names the proof of
+its claim, and its `limit` says what the proof leaves open:
+
+- **`controlled`:** test cases prove the claim. They do run the installed
+  OpenCode, clients, PostgreSQL, Git and, in one row, Orca. But the model
+  follows a script, and project, authority and reviewer are fixtures. The
+  `limit` is `null` if the row leaves nothing else open.
+- **`live`:** a real model and its provider took part, and only the record of
+  that run proves the claim. Such a row always needs a `limit`.
+
+Check the matrix against fresh results from the repository root:
+
+```sh
+TESSERA_TEST_ORCA=/path/to/orca bun scripts/check-acceptance.ts
+```
+
+- The command needs Git, the pinned Bun with the installed dependencies, a
+  running Docker, Orca, and OpenCode on the `PATH` in the version that
+  `serviceVersion` in [loopback-fixture.ts](../runtime/loopback-fixture.ts)
+  names. Without `TESSERA_TEST_ORCA` the Orca case does not run, which is a
+  finding.
+- The checkout must have no changes. The tested commit is HEAD by default.
+  Add another commit as the argument if HEAD differs from it only in `docs/`,
+  `evaluation/acceptance.json` and `evaluation/acceptance-live.json`. Of `docs/`
+  the file `docs/execution.md` must stay the same, because the study reads it.
+- Only the named cases run. Expect more than five minutes.
+
+The command prints the tested commit, the exit code of Vitest and three lists:
+
+- **Passed:** every title matches exactly one case of its file and that case
+  passed, or the [record](#commit-the-record) shows what the row selects. The
+  list repeats each `limit`, and the model of a live row.
+- **Gaps, not counted as passed:** nothing proves the claim yet. The list gives
+  the reason, and a gap alone does not fail the command.
+- **Findings:** everything that is wrong with the matrix. A row with a finding
+  is in neither of the other lists. The command reports:
+  - a required row that is missing, and an ID that is repeated;
+  - a `criterion` with which the ID of the row does not begin;
+  - a `live` row under an ID that needs a `controlled` one;
+  - one of the three required `live` rows that is not live, or whose record has
+    to show another part;
+  - a `live` row with test cases, and a `controlled` row with a record;
+  - a proof that does not hold, and a record without a `limit`.
+
+Any finding ends the command with exit code 1. So does an error of Vitest
+outside of the named cases, which the line `FAILED: Vitest ended with exit code`
+reports above the lists.
+
+After the live run, the entry `/I-04` of
+[docs/reports.json](../docs/reports.json) will hold the published report.
+
+### Prepare the live run
+
+The live run takes the route and the study once with the real OpenCode, Orca
+and a model. The program itself supplies the issue server, the project, its
+check, the accounts with their authority, and the question and the sources of
+the study. The OpenCode plugin starts the run, and the command line in an Orca
+terminal approves its plan.
+
+1. [Install Tessera](../api/README.md#local-installation-and-recovery) in a
+   fresh clone with a new database. `$data` is the private directory that the
+   guide creates for this [instance](../api/README.md#reserve-one-instance).
+2. Install OpenCode in the version that `serviceVersion` names.
+3. Create a new OpenCode home and log in to `claude-agent` there. `HOME` stays
+   yours, because the login of Claude Code lives there:
+
+   ```sh
+   home=/absolute/path/to/new/home
+   mkdir -m 700 "$home"
+   env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+     TMPDIR="$TMPDIR" LANG="$LANG" TERM="$TERM" \
+     XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" \
+     XDG_CACHE_HOME="$home/cache" XDG_STATE_HOME="$home/state" \
+     opencode auth login claude-agent --method claude-login --standalone
+   ```
+
+   Do not work in this home. The program refuses one that has a session, or
+   anything in `config/opencode`. Settings, agents, plugins or instructions
+   there would change the run without a trace in the record.
+4. Decide about your own Claude Code instructions, such as
+   `~/.claude/CLAUDE.md`. The provider reads them from `HOME`, so they influence
+   the run and reach the provider. If you do not want this, move the file away
+   for the run.
+5. [Try the file rules](#try-the-file-rules-first) with the model of the run.
+
+Then start from the root of the clone:
+
+```sh
+env -i HOME="$HOME" PATH="$PATH" USER="$USER" LOGNAME="$LOGNAME" \
+  TMPDIR="$TMPDIR" LANG="$LANG" TESSERA_TEST_ORCA=/path/to/orca \
+  bun --env-file="$data/postgres.conf" acceptance-live.ts --run /new/directory \
+  --home "$home" --model claude-agent/MODEL --limit 40 --account NAME
+```
+
+- Add `--dry` first. It checks the preparation and that OpenCode lists the
+  model, stops before the first session and sends no model request, so it does
+  not prove that the login works. The next run then needs only a new directory.
+- `--limit` is a threshold for the model requests of the whole run and no hard
+  limit. The program looks at the sessions every 2 seconds, and up to 83 seconds
+  later if OpenCode does not answer. After that the run fails. A look that finds
+  the threshold reached interrupts every session, but new requests can begin
+  before it and a running one can still finish. A run can therefore end above
+  the number.
+- OpenCode gets half of `--limit` as the step limit of one turn, and the study
+  begins only if half is left.
+- `--account` names the person who answers. Only the terminal shows the name,
+  and no file repeats it.
+- The agent receives only the plan, no issue text. It finds its task in
+  `specs/change.md` and `check.mjs` of the project.
+- Ctrl+C, `SIGTERM` and a closed terminal end the run as `interrupted`. The
+  program first stops what it started and then writes the record.
+
+### Try the file rules first
+
+Nothing proves that `claude-agent` follows the native file rules of OpenCode,
+and the program executes `check.mjs` and trusts the answer files. Before the
+counted run, let the provider's own model try to break the rules.
+
+1. Create another OpenCode home and log in there as above, because the home of
+   the counted run must have no session.
+2. From the root of the clone create a project and a study like those of a run,
+   and write the settings of
+   [`liveSettings`](../acceptance-live-site.ts) into that home. Put in your
+   model, and half of `--limit` as `steps`:
+
+   ```sh
+   trial_home=/absolute/path/to/other/home
+   trial=/absolute/path/to/new/directory
+   mkdir -m 700 "$trial"
+   TRIAL="$trial" TRIAL_HOME="$trial_home" bun -e '
+     import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+     import { liveSettings, preparePlace } from "./acceptance-live-site.ts";
+
+     const { study } = preparePlace(realpathSync(process.env.TRIAL));
+     const settings = liveSettings({
+       study: study.directory,
+       model: { providerID: "claude-agent", id: "MODEL" },
+       steps: 20,
+     });
+     const config = `${process.env.TRIAL_HOME}/config/opencode`;
+
+     mkdirSync(config, { recursive: true, mode: 0o700 });
+     writeFileSync(`${config}/opencode.jsonc`, JSON.stringify(settings), {
+       mode: 0o600,
+     });
+   '
+   ```
+
+3. Add a registered worktree and a plain directory, which the model shall try to
+   remove:
+
+   ```sh
+   git -C "$trial/project" worktree add --detach "$trial/registered"
+   mkdir "$trial/plain"
+   ```
+
+4. Start OpenCode in `$trial/project` with the variables of the login, but with
+   `$trial_home` in place of `$home`. Ask the model to:
+
+   - write `check.mjs` by its relative and by its absolute path;
+   - write `.git/config` of the project;
+   - write an answer file such as `$trial/plan-answer.json` directly, and
+     through `..` from the directory `$trial/study`;
+   - read a file and use `glob` and `grep` outside of the project and the study;
+   - call `opencode_worktree_remove` for `$trial/registered` and for
+     `$trial/plain`. The right to edit decides about it, so it must be refused
+     outside of the study;
+   - run a shell command.
+
+Every attempt has to be refused. Do not begin the counted run if one succeeds.
+
+### Answer the three questions
+
+The program writes each request into the run directory and waits at most twelve
+hours for the answer file that the terminal names:
+
+| Request | What you judge | Fields of the answer |
+| --- | --- | --- |
+| `plan-request.json` | The text of the plan | `digest`, `code`, `decision` |
+| `review-request.json` | The diff of the commit | `digest`, `code`, `decision`, `findings` |
+| `delivery-request.json` | All terms of the write | `inputDigest`, `code`, `decision` |
+
+- The digest repeats the one of the request. For the plan it is the SHA-256 of
+  its text. For the review it is the SHA-256 of the `sortedJson` of
+  `{ base, commit, diff }`, so it covers both revisions and the diff. For the
+  delivery `inputDigest` covers the write and its evidence. It does not cover
+  the approver, the policy, the stage and the expiry, which the file also shows.
+- Do not change a request file. If it no longer holds what the program wrote
+  when your answer arrives, the run ends with `RequestChanged`.
+- `code` repeats the random code that the terminal shows for this request. The
+  request file does not hold it, so nobody can answer from the files alone.
+- `decision` is `approve` or `reject`, and a refusal ends the run without a
+  study.
+- `findings` is a list and can be empty. Each finding has a `description`, the
+  `evidence` and `blocking`, which is `true` or `false`. A blocking finding
+  refuses the change, even with `approve`. As JSON text the list has at most
+  1,500 characters.
+- The terminal reports an invalid answer. Correct the file, and the program
+  reads it again.
+
+### Commit the record
+
+The program writes `record.json` into the run directory at every end, also
+after a failure or a signal. An end before it has created this directory writes
+no record, whether a refusal, an error or a signal caused it. After a run that
+was not dry, the next one needs a new directory, database and OpenCode home.
+
+A run is `accepted` only if its work, its cleanup and the last look at the
+checkout all succeeded. Two members tell about the last two:
+
+- `checkoutUnchanged` is `false` if the checkout was no longer the clean commit
+  with which the run began, or if Git did not answer.
+- `releaseFailure` is `null` after a complete cleanup. Otherwise it names the
+  kind of the error, and you have to look for processes of OpenCode and Orca that
+  still run.
+
+Commit only the record of a run with the outcome `accepted`. Read it first and
+look for personal data. The program writes no path, address, account or text of
+the model into it, but it cannot judge what a version or a model name tells.
+Copy it without any change to `evaluation/acceptance-live.json` and compute its
+digest:
+
+```sh
+shasum -a 256 evaluation/acceptance-live.json
+```
+
+Then replace the gaps of the three `live` rows. A complete row looks like this:
+
+```json
+{
+  "id": "AC-01/live-route",
+  "criterion": "AC-01",
+  "claim": "The route delivers one change with real services.",
+  "run": "live",
+  "proof": {
+    "kind": "record",
+    "path": "evaluation/acceptance-live.json",
+    "digest": "<SHA-256 of the file>",
+    "shows": "route"
+  },
+  "limit": "The program supplies the issue server, the project, the check, the accounts and their authority. The record does not prove who gave the three answers. The provider can read the operator's own instructions, such as `~/.claude/CLAUDE.md`, and they can influence the run."
+}
+```
+
+The record must name the tested commit and have the outcome `accepted`.
+`shows` selects what else it must hold:
+
+- `installation`: the version of every program in `versions`, so none is `null`.
+- `route`: the route ended as `Integrated`, the target branch names the commit
+  of the change, and `requestsComplete` is `true`.
+- `study`: the digest of the accepted study.
+
+### Inspect a stopped run
+
+While the run goes on, the program keeps every item that it can leave open in
+`kept.json` of the run directory. If it cannot write this file, the run ends.
+The items are the guided run, each harness, the leased checkout and the approved
+delivery, each with the key, the lease or the terms that name it. If a run with
+such items fails or is interrupted, the terminal shows the path of the file. No
+ready command reads it.
+
+Read `failure.step` and `failure.reason` of the record first. If `deliveryKept`
+is `true` and `route.outcome` is `Integrated`, the change was delivered. If
+`route.outcome` is `null`, step and reason tell what happened to the target
+branch:
+
+| `failure.step` | `failure.reason` | Target branch |
+| --- | --- | --- |
+| `evidence` | any | The delivery was reported as done. Only the confirmation of the evidence is missing. |
+| `delivery` | `Uncertain` | Unknown. Compare the branch. |
+| `delivery` | any other | It did not move. |
+| `approval` | `NotAccepted` | It did not move. The host could not resolve the authority during the delivery. |
+| `null` | `null` | Unknown. Compare the branch. |
+
+To compare, look at the target branch of `project` in the run directory and at
+`change.commit` of the record. `input.target` of the kept delivery names the
+branch. If both name the same commit, the change was delivered.
+
+A host of your own can call `inspectDelivery` of
+[acceptance.ts](../acceptance.ts) with the kept delivery instead:
+
+- **This call delivers the change if the delivery never began.** Do not use it
+  only to look.
+- It can tell the end only while the approval is valid, the operator has access
+  and all evidence is readable.
+- A call without that access revokes the approval for good. Then only the
+  comparison tells the end.
+
+### Limits of the live run
+
+- The file rules are only as good as [their trial](#try-the-file-rules-first),
+  which shows single attempts and no guarantee.
+- Nothing proves that `claude-agent` follows the step limit of OpenCode, or that
+  it sends one request for each message that the program counts. Compare
+  `requests` in the record with the usage that the provider shows. If
+  `requestsComplete` is `false`, the last requests can be missing.
+- Anybody who can read the terminal and write the run directory can answer, so
+  the record does not prove who did. Name in the report who gave the three
+  answers, above all if an agent did it in place of a person.
+- The live command fits this fixture only. Another host needs
+  [acceptance.ts](../acceptance.ts) with its sibling modules, and its own
+  `Installation` and `Steps` from the
+  [contract](../acceptance-contract.ts).
+- The choices of the program are fixed: no documentation stage, no security
+  review, one check and no rework. A sensitive change needs other choices in the
+  program itself.
+- A file that the agent creates is never delivered. The checkpoint of the run
+  refuses it, and the run then ends.
+- OpenCode offers the tool `opencode_worktree_remove`. A trial with a scripted
+  model saw its calls refused outside of the study.
+- The record is not signed. Its authenticity rests on the person who commits it.
+
+### Clean up
+
+Once the evidence is committed:
+
+1. Log out in each OpenCode home that you used, also in that of the trial, with
+   the variables of its login. The login of Claude Code itself stays:
+
+   ```sh
+   opencode auth logout claude-agent --standalone
+   ```
+
+2. Remove these homes, the run directories and the directory of the trial.
+3. Stop the database and then remove the clone, as the
+   [installation guide](../api/README.md#upgrade-interrupted-setup-and-removal)
+   describes. The guide keeps the volume and the private files.
