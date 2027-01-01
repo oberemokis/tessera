@@ -11737,9 +11737,9 @@
     {
       "id": "E-15",
       "title": "Correct the small findings that the last reviews left open",
-      "depends_on": ["E-13", "G-25", "G-03", "G-26"],
+      "depends_on": ["E-13", "G-25", "G-03", "G-26", "E-14"],
       "role": "implementer",
-      "problem": "The last reviews of E-13 and G-25 found every criterion met and left small findings open. Restricted stages: the checkout of a plan is resolved a second time after the start, so a link that changes meanwhile can record another directory than the one that was judged. The expiry of an approval is not compared again after its consumption, which can wait for a lock. A check with a route still accepts the open gate, so a forgotten argument would not fail closed. An existing data/tmp keeps a wider mode than a new one. A checkout inside the data directory passes the plan. A Windows path without a drive counts as absolute. A safe PATH directory can hold a link to a program in the checkout. Links at data/cache and data/state are not judged, and a start without PATH lets a shell search the working directory. A foreign prompt between two answers does not stop the next answer. Host writes: two receipts are built inside their selector, some names and comments say something else than the code, and the conditions for enabling a route stand below an unrelated heading. The texts about readers promise one exact group, but a write compares only the visibility of the target, so a new member of a private repository is never noticed. The entry that the tests use for a push without its host operation is a production export that no rule protects. Tests: opencode-restricted.test.ts holds about 3,500 lines of restricted cases in one suite with repeated steps, and several checks have no sensitive case. GitLab pipeline evidence (G-03): several rules have no case that would notice their loss, among them the project of a started pipeline and the complete coverage beside a skipped pipeline. Pipelines and failed jobs of the source project can use up the limits that they share with the target. The password of a .netrc line stays in a log excerpt. Some comments, names and pages say less than the code does. Runs from issues (G-26): the page counts three cases in which a step saves no withdrawal, leaves out an interruption before the step begins to check the issue, and calls a refusal and a failure of the policy check by one name. It does not say that the digest of a source covers neither the brief nor the start. After the loss of a record and its start its advice leads to an approval without a digest. It promises a removed text after a lost commit answer, although a refused removal commits only its audit entry. A condition of the query for a removed text has no reason beside it, one function is named like the state of a cancelled run, and two field contracts are incomplete. No case lets the policy check end with a defect after an interrupted step. One helper of the tests deletes more than its name says, and several blocks and assertions are repeated.",
+      "problem": "The last reviews of E-13 and G-25 found every criterion met and left small findings open. Restricted stages: the checkout of a plan is resolved a second time after the start, so a link that changes meanwhile can record another directory than the one that was judged. The expiry of an approval is not compared again after its consumption, which can wait for a lock. A check with a route still accepts the open gate, so a forgotten argument would not fail closed. An existing data/tmp keeps a wider mode than a new one. A checkout inside the data directory passes the plan. A Windows path without a drive counts as absolute. A safe PATH directory can hold a link to a program in the checkout. Links at data/cache and data/state are not judged, and a start without PATH lets a shell search the working directory. A foreign prompt between two answers does not stop the next answer. Host writes: two receipts are built inside their selector, some names and comments say something else than the code, and the conditions for enabling a route stand below an unrelated heading. The texts about readers promise one exact group, but a write compares only the visibility of the target, so a new member of a private repository is never noticed. The entry that the tests use for a push without its host operation is a production export that no rule protects. Tests: opencode-restricted.test.ts holds about 3,500 lines of restricted cases in one suite with repeated steps, and several checks have no sensitive case. GitLab pipeline evidence (G-03): several rules have no case that would notice their loss, among them the project of a started pipeline and the complete coverage beside a skipped pipeline. Pipelines and failed jobs of the source project can use up the limits that they share with the target. The password of a .netrc line stays in a log excerpt. Some comments, names and pages say less than the code does. Runs from issues (G-26): the page counts three cases in which a step saves no withdrawal, leaves out an interruption before the step begins to check the issue, and calls a refusal and a failure of the policy check by one name. It does not say that the digest of a source covers neither the brief nor the start. After the loss of a record and its start its advice leads to an approval without a digest. It promises a removed text after a lost commit answer, although a refused removal commits only its audit entry. A condition of the query for a removed text has no reason beside it, one function is named like the state of a cancelled run, and two field contracts are incomplete. No case lets the policy check end with a defect after an interrupted step. One helper of the tests deletes more than its name says, and several blocks and assertions are repeated. Stop of agent trees (E-14): a cancellation whose lookup of the prompted session gets no answer saves nothing and sends nothing, although the record names the session and its children. The search for sessions starts only at the prompted session, so a lost list there hides what stands below a recorded child, and a child that only the job list names gets no interrupt. A job or a session that begins while the last pass still searches gets no stop although the call answers requested. By the code a cancellation itself saves no end, so the lease waits for a later observation. Several sentences of the two pages leave out a condition. No case lets a history without an end receive its end between the two reads of an observation, and some cases have no control without interference. Names, comments and repeated steps of the tests say less or something else than the code.",
       "goal": "Make each named check fail closed, give every untested check a case that notices its loss, and split the suite of the restricted stages so that a reader finds one rule in one place.",
       "rationale": "None of these findings shows wrong behavior on a route that exists today. They would cost more once a production route uses the code.",
       "outputs": [
@@ -11791,6 +11791,18 @@
         "state/postgres-source-removal.ts",
         "local-issues.test.ts",
         "state/postgres-issues.test.ts",
+        "runtime/opencode-stop.ts",
+        "runtime/opencode-placement.ts",
+        "runtime/opencode-children.ts",
+        "runtime/opencode-work.ts",
+        "harness.test.ts",
+        "runtime/opencode-background.test.ts",
+        "runtime/opencode-placement.test.ts",
+        "runtime/opencode-stop.test.ts",
+        "runtime/opencode-work.test.ts",
+        "runtime/work-store.test.ts",
+        "runtime/transport-fixture.ts",
+        "runtime/work-fixture.ts",
         "docs/reports.json#/E-15"
       ],
       "acceptance": [
@@ -11803,7 +11815,10 @@
         "Break each of these rules of the GitLab pipeline evidence once and find a failing case: the project in the answer about a started pipeline, complete pipelines beside a skipped pipeline of a project without permission both for a listed and for a started one, a newer pipeline of another commit in the order of the logs, the jobs and the trigger jobs of a pipeline after a failed second look at one of the two lists, complete files after a failed list of pipelines, the excerpt of a log that would start too late, and a setting whose name only ends in _auth. Let the gate refuse an incomplete list that lacks the required job in a case of its own file, and measure the redaction of lines with the prefix of GitLab.",
         "Keep the pipelines and failed jobs of the source project from using up the limits that they share with the target, or name this limit in the conditions for enabling a route with GitLab. Replace the password of a .netrc line in an excerpt. Return the wait of a rate limit from the collection of pipelines as the collection of changes does, or describe why it is absent. Correct the comments, names and pages that the last review of G-03 listed, among them the contract of the job lists of a reader, the reasons of an incomplete part, the third cause of a truncated log and the findings of a wrong trigger job. Let the helper that is named after the order of the logs check that order in every call. Give each repeated flow of the changed tests one helper, and keep every case and its expectation.",
         "Correct the page on runs from issues. Name an interruption before the step begins to check the issue among the cases without a saved withdrawal, and separate a policy check that cannot complete from one that refuses. Say there and in the contract of the field that the digest of a source leaves out the brief and the fields of the start, and advise to read the source again after a review. Advise to reject a run whose source was shown before and whose record and start are lost. Describe what a removal has committed when only the answer to its commit is lost, also for a refused removal. Give the reason for the condition on removed texts beside the query, complete the contracts of the two digest fields, and rename the end of an interrupted or broken step so that it does not read like a cancelled run.",
-        "Let the policy check end with a defect after an interrupted step, and require the interruption as the outcome. Give the helper of the tests that deletes every command of an execution, and those that change a session in place, names that say so. Reuse the existing helpers for a start and a removal, give each repeated block one helper and each group of generic assertions a named function. Keep every case and its expectation."
+        "Let the policy check end with a defect after an interrupted step, and require the interruption as the outcome. Give the helper of the tests that deletes every command of an execution, and those that change a session in place, names that say so. Reuse the existing helpers for a start and a removal, give each repeated block one helper and each group of generic assertions a named function. Keep every case and its expectation.",
+        "Lose every lookup of the prompted session while the service answers interrupts, and find the cancellation saved and one interrupt each for that session and a recorded child; a denied lookup or another session still fails and sends nothing. Lose only the lists of the prompted session while a recorded child names a working session, and separately while the job list names a running child, and find one interrupt for each and no confirmation. Let a job, and separately a session, begin after the pass has read the jobs and the lists, and find it stopped by a later pass before the call answers requested. Keep the limits of a stop on time, passes and sessions.",
+        "Correct the pages on stopping and observing agents. Say that a later round of another client saves no cancellation only after the end, that a stage whose history changed stays unknown until someone observes it again, that only a read that ends as UnknownOutcome leads to the lookup of the session, and that an interrupt without the grant loadSession stays pending. Say that recorded children are left out when the record cannot be read either. Keep one function for the key of a unit, name the condition that every job and session is known, give the reason for leaving out the commands of other clients beside the call, and use one word for recorded sessions and one for unread pages.",
+        "Break each of these rules once and find a failing case: a history without an end that receives its end between the two reads holds the attempt back, a held observation without interference completes the attempt, and a denial during the search for sessions comes after the cancellation was saved. Name the unreadable history in the titles of the three cases about later work, and correct the names, comments and titles that the last review of E-14 listed. Give the recognition of requests, the limit of one request, the key of the attempt lock, the read of the first child and the checks of a late cancellation one place each, name the remaining inline callbacks, and split the case that holds two writes. Keep every case and its expectation."
       ],
       "acceptance_ids": [
         "E-15:AC-01",
@@ -11815,7 +11830,10 @@
         "E-15:AC-07",
         "E-15:AC-08",
         "E-15:AC-09",
-        "E-15:AC-10"
+        "E-15:AC-10",
+        "E-15:AC-11",
+        "E-15:AC-12",
+        "E-15:AC-13"
       ],
       "external_inputs": [
         "Disposable PostgreSQL containers, the pinned OpenCode release with synthetic models, and the controlled GitHub and GitLab servers of G-25 on loopback addresses.",
@@ -11841,6 +11859,16 @@
           "kind": "observation",
           "statement": "The helper loseFirstRecordAndStart deletes every command of the execution, and loseFirstRecordAndStartOnly deletes the start alone.",
           "source_ref": "local-issues.test.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The cancellation of an OpenCode stage looks up the prompted session before it saves or sends anything, and a lost answer to this lookup ends the call.",
+          "source_ref": "runtime/opencode.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A pass reads the jobs first, then searches the sessions and reads the activity last, and nothing reads the jobs or the lists again before the stop is confirmed.",
+          "source_ref": "runtime/opencode-stop.ts"
         }
       ],
       "assumptions": [
@@ -11851,7 +11879,8 @@
         "Keep every answer, receipt and audit entry of E-13 and G-25 except where a criterion names a change.",
         "Run bun run check with PostgreSQL and publish observations by criterion.",
         "Keep every answer of G-03 except where a criterion names a change.",
-        "Keep every answer of G-26 except where a criterion names a change."
+        "Keep every answer of G-26 except where a criterion names a change.",
+        "Keep every answer and every limit of E-14 except where a criterion names a change."
       ],
       "non_goals": [
         "A production route for a restricted stage or a host write.",
@@ -11865,7 +11894,8 @@
         "runtime/gitlab-pipelines.ts",
         "evaluation/README.md",
         "api/README.md",
-        "local-issues.test.ts"
+        "local-issues.test.ts",
+        "runtime/opencode-stop.ts"
       ],
       "review_focus": "Try to start a service or submit a prompt under values that differ from the judged ones, and look for a case that was lost in the split.",
       "verification_refs": [
