@@ -11624,19 +11624,28 @@
       "goal": "Send a stop to every session that is known to belong to the attempt, whatever else is unclear, and keep a proven end.",
       "rationale": "The owner decided on 2026-12-25 to publish the code of E-10 with these findings open. They cost control over running work, not the lease, because the lease stays held in every case but the third.",
       "outputs": [
-        "runtime/opencode-background.ts",
-        "runtime/opencode-background.test.ts",
-        "runtime/opencode-stop.ts",
-        "runtime/opencode-stop.test.ts",
-        "runtime/opencode-work.ts",
-        "runtime/opencode-work.test.ts",
-        "runtime/work-store.ts",
-        "runtime/work-store.test.ts",
-        "runtime/opencode.ts",
-        "orchestration/harness.ts",
+        "docs/reports.json#/E-14",
         "harness.test.ts",
+        "orchestration/README.md",
+        "orchestration/harness.ts",
         "runtime/README.md",
-        "docs/reports.json#/E-14"
+        "runtime/identifier.ts",
+        "runtime/opencode-background.test.ts",
+        "runtime/opencode-background.ts",
+        "runtime/opencode-children.ts",
+        "runtime/opencode-placement.test.ts",
+        "runtime/opencode-placement.ts",
+        "runtime/opencode-restricted.test.ts",
+        "runtime/opencode-stop.test.ts",
+        "runtime/opencode-stop.ts",
+        "runtime/opencode-work.test.ts",
+        "runtime/opencode-work.ts",
+        "runtime/opencode.ts",
+        "runtime/operations.ts",
+        "runtime/transport-fixture.ts",
+        "runtime/work-fixture.ts",
+        "runtime/work-store.test.ts",
+        "runtime/work-store.ts"
       ],
       "acceptance": [
         "Cancel an attempt with 257 child sessions, and separately one with a child in another directory. Every session that was placed gets one interruption. The result stays unknown until the whole tree is seen at rest, and the lease stays held.",
@@ -11690,7 +11699,38 @@
       ],
       "review_focus": "Try to keep a child running after a cancellation, to complete an attempt with a live writer and to undo a proven end.",
       "verification_refs": ["docs/specs/security.json#/verification/1"],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-14:AC-01",
+          "revision": "1d08e5837baa3e0244fc8acb26b83c22fdf8aaa7",
+          "result": "pass",
+          "check": "Cancel an attempt with 257 children and one with a child in another directory; count the interrupts of each session, then observe the state, the saved ends and the turn; repeat with 256 children and with a child in the project directory.",
+          "artifact": "docs/reports.json#/E-14/01"
+        },
+        {
+          "acceptance_id": "E-14:AC-02",
+          "revision": "1d08e5837baa3e0244fc8acb26b83c22fdf8aaa7",
+          "result": "pass",
+          "check": "Step a requested interruption through the harness while a child of a child keeps the attempt unknown, while the tree cannot be read, while the service cannot be reached, without the right to cancel and during a running cancellation; read the saved cancellation and the pending action.",
+          "artifact": "docs/reports.json#/E-14/01"
+        },
+        {
+          "acceptance_id": "E-14:AC-03",
+          "revision": "1d08e5837baa3e0244fc8acb26b83c22fdf8aaa7",
+          "result": "pass",
+          "check": "Observe a session without a recorded start whose history ends without a rest, and the same history with the rest; repeat with a command that outlives the interrupted call, with an empty history and with a prompt that another client sends between the two reads of a session.",
+          "artifact": "docs/reports.json#/E-14/01"
+        },
+        {
+          "acceptance_id": "E-14:AC-04",
+          "revision": "1d08e5837baa3e0244fc8acb26b83c22fdf8aaa7",
+          "result": "pass",
+          "check": "Hold the read of a second client, save every end with the first one, then let the second one cancel; repeat without a saved end, with a command that another client starts after the end, and with a right to cancel that ends during the wait for the lock.",
+          "artifact": "docs/reports.json#/E-14/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-14/01",
+      "verified_revision": "1d08e5837baa3e0244fc8acb26b83c22fdf8aaa7",
       "scope": "proposal",
       "area": "E"
     },
