@@ -204,6 +204,8 @@ export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) =>
             docker("rm", "-f", "-v", container);
           }
         },
+        // A busy machine can need longer than the default limit of a hook.
+        60000,
       );
 
       suite({
